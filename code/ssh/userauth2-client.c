@@ -16,9 +16,10 @@
 #include "gss.h"
 #endif
 
+#include "pageant.h"
+
 #ifdef PUTTY_CAC
 #include "cert_common.h"
-#include "pageant.h"
 #endif // PUTTY_CAC
 #define BANNER_LIMIT 131072
 
@@ -89,6 +90,11 @@ struct ssh2_userauth_state {
     bool is_trivial_auth;
 
     agent_pending_query *auth_agent_query;
+    bool agent_query_pending;
+    bool agent_sock_attempted;
+    Socket *agent_sock;
+    Plug agent_plug;
+    strbuf *agent_sock_reply;
     bufchain banner;
     bufchain_sink banner_bs;
     StripCtrlChars *banner_scc;
@@ -119,8 +125,10 @@ static void ssh2_userauth_special_cmd(PacketProtocolLayer *ppl,
                                       SessionSpecialCode code, int arg);
 static void ssh2_userauth_reconfigure(PacketProtocolLayer *ppl, Conf *conf);
 
+static void ssh2_userauth_agent_close(struct ssh2_userauth_state *);
 static void ssh2_userauth_agent_query(struct ssh2_userauth_state *, strbuf *);
 static void ssh2_userauth_agent_callback(void *, void *, int);
+static const PlugVtable ssh2_userauth_agent_plugvt;
 static void ssh2_userauth_add_sigblob(
     struct ssh2_userauth_state *s, PktOut *pkt, ptrlen pkblob, ptrlen sigblob);
 static void ssh2_userauth_add_alg_and_publickey(
@@ -185,6 +193,7 @@ PacketProtocolLayer *ssh2_userauth_new(
     s->shgss = shgss;
     s->last_methods_string = strbuf_new();
     s->is_trivial_auth = true;
+    s->agent_plug.vt = &ssh2_userauth_agent_plugvt;
     bufchain_init(&s->banner);
     bufchain_sink_init(&s->banner_bs, &s->banner);
     s->authplugin_cmd = dupstr(authplugin_cmd);
@@ -218,6 +227,7 @@ static void ssh2_userauth_free(PacketProtocolLayer *ppl)
         sfree(s->agent_keys);
     }
     sfree(s->agent_response_to_free);
+    ssh2_userauth_agent_close(s);
     if (s->auth_agent_query)
         agent_cancel_query(s->auth_agent_query);
     filename_free(s->keyfile);
@@ -729,7 +739,7 @@ static void ssh2_userauth_process_queue(PacketProtocolLayer *ppl)
                     bind_hostkey, bind_session_id, bind_sig, false);
                 ssh2_userauth_agent_query(s, request);
                 strbuf_free(request);
-                crWaitUntilV(!s->auth_agent_query);
+                crWaitUntilV(!s->agent_query_pending);
 
                 if (!s->agent_response.ptr) {
                     ppl_logevent("Agent did not respond to "
@@ -754,6 +764,7 @@ static void ssh2_userauth_process_queue(PacketProtocolLayer *ppl)
                                      (unsigned)reply_type);
                         ppl_printf("SSH agent refused session binding.\r\n");
                         s->done_agent = true;
+                        ssh2_userauth_agent_close(s);
                         goto done_agent_query;
                     }
                 }
@@ -770,7 +781,7 @@ static void ssh2_userauth_process_queue(PacketProtocolLayer *ppl)
             put_stringz(request, PUTTYEXT("list-extended"));
             ssh2_userauth_agent_query(s, request);
             strbuf_free(request);
-            crWaitUntilV(!s->auth_agent_query);
+            crWaitUntilV(!s->agent_query_pending);
         }
         if (!s->ppl.bpp->server_sig_algs || !ssh2_userauth_agent_variants(s))
 #endif
@@ -780,7 +791,7 @@ static void ssh2_userauth_process_queue(PacketProtocolLayer *ppl)
             put_byte(request, SSH2_AGENTC_REQUEST_IDENTITIES);
             ssh2_userauth_agent_query(s, request);
             strbuf_free(request);
-            crWaitUntilV(!s->auth_agent_query);
+            crWaitUntilV(!s->agent_query_pending);
         }
         BinarySource_BARE_INIT_PL(s->asrc, s->agent_response);
 
@@ -1301,7 +1312,7 @@ static void ssh2_userauth_process_queue(PacketProtocolLayer *ppl)
                     put_uint32(agentreq, s->signflags);
                     ssh2_userauth_agent_query(s, agentreq);
                     strbuf_free(agentreq);
-                    crWaitUntilV(!s->auth_agent_query);
+                    crWaitUntilV(!s->agent_query_pending);
 
                     if (s->agent_response.ptr) {
                         ptrlen sigblob;
@@ -1338,8 +1349,10 @@ static void ssh2_userauth_process_queue(PacketProtocolLayer *ppl)
                 }
 
                 /* Do we have any keys left to try? */
-                if (++s->agent_key_index >= s->agent_key_limit)
+                if (++s->agent_key_index >= s->agent_key_limit) {
                     s->done_agent = true;
+                    ssh2_userauth_agent_close(s);
+                }
 
             } else if (s->can_pubkey && s->publickey_blob &&
                        s->privatekey_available && !s->tried_pubkey_config) {
@@ -2505,6 +2518,73 @@ static void ssh2_userauth_add_session_id(
     }
 }
 
+static void ssh2_userauth_agent_close(struct ssh2_userauth_state *s)
+{
+    if (s->agent_sock) {
+        sk_close(s->agent_sock);
+        s->agent_sock = NULL;
+    }
+    if (s->agent_sock_reply) {
+        strbuf_free(s->agent_sock_reply);
+        s->agent_sock_reply = NULL;
+    }
+}
+
+static void ssh2_userauth_agent_closing(Plug *plug, PlugCloseType type,
+                                        const char *error_msg)
+{
+    struct ssh2_userauth_state *s =
+        container_of(plug, struct ssh2_userauth_state, agent_plug);
+
+    ssh2_userauth_agent_close(s);
+    if (s->agent_query_pending)
+        ssh2_userauth_agent_callback(s, NULL, 0);
+}
+
+static void ssh2_userauth_agent_receive(Plug *plug, int urgent,
+                                        const char *data, size_t len)
+{
+    struct ssh2_userauth_state *s =
+        container_of(plug, struct ssh2_userauth_state, agent_plug);
+
+    if (len == 0 || !s->agent_query_pending || !s->agent_sock_reply)
+        return;
+
+    put_data(s->agent_sock_reply, data, len);
+    if (s->agent_sock_reply->len < 4)
+        return;
+
+    uint32_t msglen = GET_32BIT_MSB_FIRST(s->agent_sock_reply->u);
+    if (msglen == 0 || msglen > AGENT_MAX_MSGLEN - 4) {
+        ssh2_userauth_agent_close(s);
+        ssh2_userauth_agent_callback(s, NULL, 0);
+        return;
+    }
+
+    size_t frame_len = 4 + (size_t)msglen;
+    if (s->agent_sock_reply->len < frame_len)
+        return;
+
+    void *reply = snewn(frame_len, unsigned char);
+    memcpy(reply, s->agent_sock_reply->u, frame_len);
+
+    bool trailing = (s->agent_sock_reply->len > frame_len);
+    strbuf_clear(s->agent_sock_reply);
+    if (trailing)
+        ssh2_userauth_agent_close(s);
+
+    ssh2_userauth_agent_callback(s, reply, (int)frame_len);
+}
+
+static void ssh2_userauth_agent_sent(Plug *plug, size_t bufsize) {}
+
+static const PlugVtable ssh2_userauth_agent_plugvt = {
+    .log = nullplug_log,
+    .closing = ssh2_userauth_agent_closing,
+    .receive = ssh2_userauth_agent_receive,
+    .sent = ssh2_userauth_agent_sent,
+};
+
 static void ssh2_userauth_agent_query(
     struct ssh2_userauth_state *s, strbuf *req)
 {
@@ -2513,7 +2593,30 @@ static void ssh2_userauth_agent_query(
 
     sfree(s->agent_response_to_free);
     s->agent_response_to_free = NULL;
+    s->agent_response = make_ptrlen(NULL, 0);
 
+    if (!s->agent_sock && !s->agent_sock_attempted) {
+        s->agent_sock_attempted = true;
+        Socket *skt = agent_connect(&s->agent_plug);
+        if (!sk_socket_error(skt)) {
+            s->agent_sock = skt;
+        } else {
+            sk_close(skt);
+        }
+    }
+
+    if (s->agent_sock) {
+        strbuf_finalise_agent_query(req);
+        if (!s->agent_sock_reply)
+            s->agent_sock_reply = strbuf_new_nm();
+        else
+            strbuf_clear(s->agent_sock_reply);
+        s->agent_query_pending = true;
+        sk_write(s->agent_sock, req->s, req->len);
+        return;
+    }
+
+    s->agent_query_pending = true;
     s->auth_agent_query = agent_query(req, &response, &response_len,
                                       ssh2_userauth_agent_callback, s);
     if (!s->auth_agent_query)
@@ -2525,6 +2628,7 @@ static void ssh2_userauth_agent_callback(void *uav, void *reply, int replylen)
     struct ssh2_userauth_state *s = (struct ssh2_userauth_state *)uav;
 
     s->auth_agent_query = NULL;
+    s->agent_query_pending = false;
     s->agent_response_to_free = reply;
     s->agent_response = make_ptrlen(reply, replylen);
 

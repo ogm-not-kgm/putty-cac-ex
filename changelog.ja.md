@@ -14,3 +14,5 @@
   - `code/ssh/agentf.c`, `code/ssh/connection2-client.c`: 名前付きパイプのストリーム経路（`agent_connect()`）と `agent_query()` フォールバック経路の双方に対応した `agentf_new_bound()` を追加。チャネル先頭で `is_forwarding = true` を送信して応答を消費するまでバックプレッシャ付きでバッファリングし、`SSH_AGENT_EXTENSION_FAILURE`・不正長フレーム・バインド完了前切断時は `sshfwd_initiate_close()` でフェイルクローズ。既存の `agentf_new()` は SSH-1 / `sshserver` 互換のため維持。
 - **単体テスト・検証**:
   - `code/test/test_session_bind.c`, `code/CMakeLists.txt`: ワイヤエンコード、ストリーム/フォールバック状態機械、分割/結合受信、遅延 EOF、フェイルクローズを検証する `test_session_bind` を追加し、`test_session_bind`, `test_bpp`, `test_conf`, `plink`, `pscp`, `psftp`, `putty`, `sshserver` のビルドおよび Oracle Linux 10（`OpenSSH_9.9p1`）対向 E2E 検証を実施。
+- **認証フェーズにおける SSH エージェント接続の永続化**:
+  - `code/ssh/userauth2-client.c`: 接続単位でバインドを保持する標準 OpenSSH `ssh-agent` 系とも完全に互換動作させるため、`session-bind@openssh.com`・`list-extended`・`SSH2_AGENTC_REQUEST_IDENTITIES`・`SSH2_AGENTC_SIGN_REQUEST` を単一の `agent_connect()` ストリームソケット上で連続実行するよう改善。`WM_COPYDATA` のみの環境や拡張受信時に即切断する非準拠エージェントに対しては自動的に `agent_query()` へフォールバックし、認証完了・拒否・解放時にソケットを確実にクローズする。OL10（`OpenSSH_9.9p1`）対向の `conn-strict` / `drop-on-bind` E2E テストで検証済み。
