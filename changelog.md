@@ -49,3 +49,18 @@ Integrated the `ranvis-puty` (`ranvis2` branch, `a3cce3a4..17868b58`) extension 
     - Removed redundant certificate setting assignment in `code/settings.c`, and updated `packager/build.cmd` and test scripts (`tools/Test-PuTTYCAC*.ps1`, `code/test/sclog/CMakeLists.txt`).
 - **Version update (`0.85.3+rv20260820.p2`)**:
   - `code/version.h`: Updated `RELEASE` / `TEXTVER` to `0.85.3+rv20260820.p2` and `BINARY_VERSION` to `0,85,3,2`.
+
+## `0.85.3+rv20260820.p3` (2026-12-05)
+- **Merged `feat/session-bind` (OpenSSH `session-bind@openssh.com` client support & persistent agent connection)**:
+  - **KEX / transport / connection layer piping**:
+    - `code/ssh/transport2.h`, `code/ssh/kex2-client.c`, `code/ssh/transport2.c`, `code/ssh/ppl.h`: Captured immutable `initial_hostkey_blob` (`ssh_key_public_blob(s->hkey, ...)`) and `initial_kex_sig` (`strbuf_dup(s->sigdata)`) immediately after `ssh_key_verify()` succeeds on the initial non-GSSAPI key exchange, freed them in `ssh2_transport_free()`, and exposed `ssh2_transport_get_session_bind_info()`.
+    - `code/ssh/connection2.h`, `code/ssh/connection2.c`, `code/ssh/ssh.c`: Added `transport_layer` wiring via `ssh2_connection_set_transport_layer()` so agent forwarding channels can access initial KEX binding material even when `ssh_no_userauth` is enabled.
+  - **Shared extension builder, userauth sending, & persistent agent connection**:
+    - `code/ssh.h`, `code/ssh/common.c`: Defined `SSH_AGENT_SESSION_BIND_EXT` (`"session-bind@openssh.com"`) and `ssh2_agent_build_session_bind()`.
+    - `code/ssh/userauth2-client.c`: Sent `session-bind@openssh.com` (`is_forwarding = false`) prior to `list-extended` and `SSH2_AGENTC_REQUEST_IDENTITIES`; kept a single `agent_connect()` stream socket across `session-bind@openssh.com`, `list-extended`, `SSH2_AGENTC_REQUEST_IDENTITIES`, and `SSH2_AGENTC_SIGN_REQUEST` for full compatibility with connection-scoped OpenSSH `ssh-agent` implementations, automatically falling back to `agent_query()` on `WM_COPYDATA`-only or disconnecting legacy agents, and failing closed (disabling agent authentication) on `SSH_AGENT_EXTENSION_FAILURE` (`28`).
+  - **Agent forwarding channel support**:
+    - `code/ssh/agentf.c`, `code/ssh/connection2-client.c`: Added `agentf_new_bound()` supporting both named-pipe stream forwarding (`agent_connect()`) and `agent_query()` fallback, injecting `session-bind@openssh.com` (`is_forwarding = true`) first, buffering incoming remote requests under back-pressure until the bind reply is consumed, and failing closed (`sshfwd_initiate_close()`) on `SSH_AGENT_EXTENSION_FAILURE`, malformed frames, or pre-bind socket closure. Preserved `agentf_new()` unchanged for SSH-1 and `sshserver` compatibility.
+  - **Unit tests**:
+    - `code/test/test_session_bind.c`, `code/CMakeLists.txt`: Added `test_session_bind` (linked with `stubs/no-iso2022.c`) covering wire encoding, stream/fallback binding state machines, fragmented/coalesced replies, deferred EOF, and fail-closed rejection paths.
+- **Version update (`0.85.3+rv20260820.p3`)**:
+  - `code/version.h`: Updated `RELEASE` / `TEXTVER` to `0.85.3+rv20260820.p3` and `BINARY_VERSION` to `0,85,3,3` (keeping `SSHVER` as `-Release-0.85-3`).

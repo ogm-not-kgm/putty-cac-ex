@@ -52,6 +52,7 @@ struct ssh2_connection_state {
 
     ConnectionLayer cl;
     PacketProtocolLayer ppl;
+    PacketProtocolLayer *transport_layer;
 };
 
 typedef void (*gr_handler_fn_t)(struct ssh2_connection_state *s,

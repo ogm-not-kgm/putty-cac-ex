@@ -49,3 +49,18 @@
     - `code/settings.c` の冗長な証明書設定代入を削除、`packager/build.cmd`・テストスクリプト (`tools/Test-PuTTYCAC*.ps1`, `code/test/sclog/CMakeLists.txt`) を更新。
 - **バージョン更新 (`0.85.3+rv20260820.p2`)**:
   - `code/version.h`: `RELEASE` / `TEXTVER` を `0.85.3+rv20260820.p2`、`BINARY_VERSION` を `0,85,3,2` に更新。
+
+## `0.85.3+rv20260820.p3` (2026-12-05)
+- **`feat/session-bind` の取り込み（OpenSSH `session-bind@openssh.com` クライアント対応およびエージェント接続の永続化）**:
+  - **鍵交換層〜認証層・接続層への配管**:
+    - `code/ssh/transport2.h`, `code/ssh/kex2-client.c`, `code/ssh/transport2.c`, `code/ssh/ppl.h`: 非 GSSAPI の初回鍵交換における `ssh_key_verify()` 成功直後に `initial_hostkey_blob`（`ssh_key_public_blob(s->hkey, ...)`）と `initial_kex_sig`（`strbuf_dup(s->sigdata)`）を不変フィールドとして保存し、`ssh2_transport_free()` での解放と `ssh2_transport_get_session_bind_info()` を実装。
+    - `code/ssh/connection2.h`, `code/ssh/connection2.c`, `code/ssh/ssh.c`: `ssh2_connection_set_transport_layer()` を追加し、`ssh_no_userauth` 有効時も含め接続層から初回 KEX 情報を参照できるよう配線。
+  - **メッセージビルダー・認証時送信・エージェント接続の永続化**:
+    - `code/ssh.h`, `code/ssh/common.c`: `SSH_AGENT_SESSION_BIND_EXT`（`"session-bind@openssh.com"`）および `ssh2_agent_build_session_bind()` を追加。
+    - `code/ssh/userauth2-client.c`: `list-extended` や `SSH2_AGENTC_REQUEST_IDENTITIES` より前に `is_forwarding = false` で送信。さらに接続単位でバインドを保持する標準 OpenSSH `ssh-agent` 系とも完全互換動作するよう、`session-bind@openssh.com`・`list-extended`・`SSH2_AGENTC_REQUEST_IDENTITIES`・`SSH2_AGENTC_SIGN_REQUEST` を単一の `agent_connect()` ストリームソケット上で連続実行する永続接続化を実装（`WM_COPYDATA` のみの環境や拡張で即切断する非準拠エージェントは `agent_query()` へ自動フォールバック、`SSH_AGENT_EXTENSION_FAILURE` (`28`) 等の明示拒否時はフェイルクローズ）。
+  - **エージェント転送チャネル対応**:
+    - `code/ssh/agentf.c`, `code/ssh/connection2-client.c`: 名前付きパイプのストリーム経路（`agent_connect()`）と `agent_query()` フォールバック経路の双方に対応した `agentf_new_bound()` を追加。チャネル先頭で `is_forwarding = true` を送信して応答を消費するまでバックプレッシャ付きでバッファリングし、`SSH_AGENT_EXTENSION_FAILURE`・不正長フレーム・バインド完了前切断時は `sshfwd_initiate_close()` でフェイルクローズ。既存の `agentf_new()` は SSH-1 / `sshserver` 互換のため維持。
+  - **単体テスト**:
+    - `code/test/test_session_bind.c`, `code/CMakeLists.txt`: ワイヤエンコード、ストリーム/フォールバック状態機械、分割/結合受信、遅延 EOF、フェイルクローズを検証する `test_session_bind`（`stubs/no-iso2022.c` リンク付き）を追加。
+- **バージョン更新 (`0.85.3+rv20260820.p3`)**:
+  - `code/version.h`: `RELEASE` / `TEXTVER` を `0.85.3+rv20260820.p3`、`BINARY_VERSION` を `0,85,3,3` に更新（`SSHVER` は `-Release-0.85-3` を維持）。
