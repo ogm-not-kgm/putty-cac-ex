@@ -2,6 +2,7 @@
 
 #include <Windows.h>
 #include <bcrypt.h>
+#include <webauthn.h>
 #include <fido.h>
 #include <string.h>
 #include <sddl.h>
@@ -322,9 +323,15 @@ int wmain(int iArgc, WCHAR** sArgv)
 							if (!aPubKeyData || !aCredId || !iCredIdLen || iCredIdLen > FIDO_MAX_CREDID_LEN ||
 								iPubKeyLen != key.tHeader.cbKey * (iCredAlg == COSE_EDDSA ? 1 : 2)) continue;
 							memcpy(key.pCoordinates, aPubKeyData, iPubKeyLen);
+							int prot = fido_cred_prot(tCred);
+							DWORD verification = WEBAUTHN_USER_VERIFICATION_OPTIONAL_WITH_CREDENTIAL_ID_LIST;
+							if (prot == FIDO_CRED_PROT_UV_REQUIRED)
+								verification = WEBAUTHN_USER_VERIFICATION_REQUIRED;
+							else if (prot == FIDO_CRED_PROT_UV_OPTIONAL)
+								verification = WEBAUTHN_USER_VERIFICATION_OPTIONAL;
 							if (cert_fido_update_cache(sSidToModify, sRelyingPartyIdUnicode, &key,
 								(DWORD)(sizeof(key.tHeader) + iPubKeyLen), aCredId, (DWORD)iCredIdLen,
-								fido_cred_prot(tCred), NULL))
+								verification, NULL))
 								iKeyCount++;
 						}
 					}

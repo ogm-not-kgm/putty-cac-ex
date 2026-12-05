@@ -31,6 +31,7 @@ $MasterTargets = @(
     'pterm',
     'putty',
     'puttygen',
+    'puttyimp',
     'puttytab',
     'puttytel'
 )
@@ -45,6 +46,7 @@ $ExpectedExeNames = @(
     'putty-d2ddw.exe',
     'putty.exe',
     'puttygen.exe',
+    'puttyimp.exe',
     'puttytab.exe',
     'puttytel.exe'
 )

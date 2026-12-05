@@ -284,6 +284,14 @@ PacketProtocolLayer *ssh2_connection_new(
     return &s->ppl;
 }
 
+void ssh2_connection_set_transport_layer(
+    PacketProtocolLayer *conn, PacketProtocolLayer *transport)
+{
+    struct ssh2_connection_state *s =
+        container_of(conn, struct ssh2_connection_state, ppl);
+    s->transport_layer = transport;
+}
+
 static void ssh2_connection_free(PacketProtocolLayer *ppl)
 {
     struct ssh2_connection_state *s =

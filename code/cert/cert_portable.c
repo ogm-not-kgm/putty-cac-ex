@@ -463,34 +463,161 @@ void cert_fido_cache_unlock(HANDLE mutex)
 	CloseHandle(mutex);
 }
 
-BOOL cert_fido_update_cache(LPCWSTR sid, LPCWSTR app, const fido_public_key_buffer_t *key, DWORD key_len,
-	const BYTE *id, DWORD id_len, DWORD verification, const CRYPT_DATA_BLOB *expected)
+static BOOL cert_fido_build_root_path(LPCWSTR sid, HKEY *user_out, WCHAR *path, size_t path_len)
+{
+	*user_out = sid ? HKEY_USERS : HKEY_CURRENT_USER;
+	if (!sid) {
+		if (_countof(FIDO_REG_ROOT) > path_len) return FALSE;
+		wcscpy_s(path, path_len, FIDO_REG_ROOT);
+		return TRUE;
+	}
+	PSID parsed;
+	if (!ConvertStringSidToSidW(sid, &parsed)) return FALSE;
+	LocalFree(parsed);
+	if (wcslen(sid) + _countof(FIDO_REG_ROOT) + 1 > path_len) return FALSE;
+	swprintf_s(path, path_len, L"%s\\%s", sid, FIDO_REG_ROOT);
+	return TRUE;
+}
+
+static BOOL cert_fido_resolve_rpid_from_root(HKEY root, LPCWSTR key_id, LPWSTR rp_id, size_t rp_id_len)
+{
+	if (!key_id || !rp_id || rp_id_len == 0) return FALSE;
+	DWORD bytes = (DWORD)(rp_id_len * sizeof(WCHAR));
+	if (root && RegGetValueW(root, L"RpIds", key_id, RRF_RT_REG_SZ, NULL, rp_id, &bytes) == ERROR_SUCCESS &&
+		rp_id[0] != L'\0') {
+		return TRUE;
+	}
+	if (wcslen(key_id) >= rp_id_len) return FALSE;
+	wcscpy_s(rp_id, rp_id_len, key_id);
+	return TRUE;
+}
+
+BOOL cert_fido_resolve_rpid(LPCWSTR sid, LPCWSTR key_id, LPWSTR rp_id, size_t rp_id_len)
+{
+	if (!key_id || !rp_id || rp_id_len == 0) return FALSE;
+	WCHAR path[256];
+	HKEY user = HKEY_CURRENT_USER;
+	if (!cert_fido_build_root_path(sid, &user, path, _countof(path))) return FALSE;
+	HKEY root = NULL;
+	if (cert_portable_RegOpenKeyExW(user, path, 0, KEY_READ, &root) != ERROR_SUCCESS) {
+		return cert_fido_resolve_rpid_from_root(NULL, key_id, rp_id, rp_id_len);
+	}
+	BOOL ok = cert_fido_resolve_rpid_from_root(root, key_id, rp_id, rp_id_len);
+	RegCloseKey(root);
+	return ok;
+}
+
+static BOOL cert_fido_key_id_in_use(HKEY root, LPCWSTR key_id)
+{
+	DWORD size = 0;
+	LSTATUS rc1 = RegGetValueW(root, L"PubKeyBlobs", key_id, RRF_RT_REG_BINARY, NULL, NULL, &size);
+	if (rc1 == ERROR_SUCCESS || rc1 == ERROR_MORE_DATA) return TRUE;
+	LSTATUS rc2 = RegGetValueW(root, L"CredIdBlobs", key_id, RRF_RT_REG_BINARY, NULL, NULL, &size);
+	return (rc2 == ERROR_SUCCESS || rc2 == ERROR_MORE_DATA);
+}
+
+static BOOL cert_fido_find_matching_key_id(HKEY root, LPCWSTR rp_id, const BYTE *id, DWORD id_len,
+	LPWSTR out_key_id, size_t out_key_id_len)
+{
+	HKEY cred_key = NULL;
+	if (RegOpenKeyExW(root, L"CredIdBlobs", 0, KEY_READ, &cred_key) != ERROR_SUCCESS) return FALSE;
+	BOOL found = FALSE;
+	for (DWORD idx = 0; ; idx++) {
+		WCHAR name[FIDO_MAX_APPID_LEN];
+		DWORD name_len = _countof(name);
+		BYTE existing_id[FIDO_MAX_CREDID_LEN];
+		DWORD existing_len = sizeof(existing_id);
+		DWORD type = 0;
+		LSTATUS rc = RegEnumValueW(cred_key, idx, name, &name_len, NULL, &type, existing_id, &existing_len);
+		if (rc == ERROR_MORE_DATA) continue;
+		if (rc != ERROR_SUCCESS) break;
+		if (type != REG_BINARY || existing_len != id_len || memcmp(existing_id, id, id_len) != 0) continue;
+
+		WCHAR existing_rp[FIDO_MAX_APPID_LEN];
+		if (cert_fido_resolve_rpid_from_root(root, name, existing_rp, _countof(existing_rp)) &&
+			wcscmp(existing_rp, rp_id) == 0) {
+			if (wcslen(name) < out_key_id_len) {
+				wcscpy_s(out_key_id, out_key_id_len, name);
+				found = TRUE;
+			}
+			break;
+		}
+	}
+	RegCloseKey(cred_key);
+	return found;
+}
+
+static BOOL cert_fido_pick_key_id(HKEY root, LPCWSTR rp_id, const BYTE *id, DWORD id_len,
+	LPWSTR out_key_id, size_t out_key_id_len)
+{
+	if (cert_fido_find_matching_key_id(root, rp_id, id, id_len, out_key_id, out_key_id_len)) {
+		return TRUE;
+	}
+	if (!cert_fido_key_id_in_use(root, rp_id)) {
+		if (wcslen(rp_id) >= out_key_id_len) return FALSE;
+		wcscpy_s(out_key_id, out_key_id_len, rp_id);
+		return TRUE;
+	}
+
+	/* Generate a deterministic short suffix from credential ID for additional keys sharing rp_id. */
+	DWORD hash = 0x811c9dc5u;
+	for (DWORD i = 0; i < id_len; i++) {
+		hash ^= id[i];
+		hash *= 0x01000193u;
+	}
+	if (swprintf_s(out_key_id, out_key_id_len, L"%s [%08x]", rp_id, hash) > 0 &&
+		!cert_fido_key_id_in_use(root, out_key_id)) {
+		return TRUE;
+	}
+	for (unsigned suffix = 1; suffix < 1000; suffix++) {
+		if (swprintf_s(out_key_id, out_key_id_len, L"%s [%08x-%u]", rp_id, hash, suffix) > 0 &&
+			!cert_fido_key_id_in_use(root, out_key_id)) {
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+BOOL cert_fido_update_cache_ex(LPCWSTR sid, LPCWSTR app, const fido_public_key_buffer_t *key, DWORD key_len,
+	const BYTE *id, DWORD id_len, DWORD verification, const CRYPT_DATA_BLOB *expected,
+	LPWSTR out_key_id, size_t out_key_id_len)
 {
 	if (!app || !id || !id_len || id_len > FIDO_MAX_CREDID_LEN ||
 		(key && (key_len < sizeof(key->tHeader) || key_len > sizeof(*key)))) return FALSE;
 
 	// Address the initiating user's cache even when the helper runs under a different account.
-	WCHAR path[256] = FIDO_REG_ROOT;
-	if (sid) {
-		PSID parsed;
-		if (!ConvertStringSidToSidW(sid, &parsed)) return FALSE;
-		LocalFree(parsed);
-		if (wcslen(sid) + _countof(FIDO_REG_ROOT) + 1 > _countof(path)) return FALSE;
-		swprintf_s(path, _countof(path), L"%s\\%s", sid, FIDO_REG_ROOT);
-	}
+	WCHAR path[256];
+	HKEY user = HKEY_CURRENT_USER;
+	if (!cert_fido_build_root_path(sid, &user, path, _countof(path))) return FALSE;
 	HANDLE mutex = cert_fido_cache_lock(sid);
 	if (!mutex) return FALSE;
 	HKEY root = NULL;
 	BOOL success = FALSE;
-	HKEY user = sid ? HKEY_USERS : HKEY_CURRENT_USER;
 	if ((key ?
 		cert_portable_RegCreateKeyExW(user, path, 0, NULL, 0, KEY_READ | KEY_WRITE, NULL, &root, NULL) :
 		cert_portable_RegOpenKeyExW(user, path, 0, KEY_READ | KEY_WRITE, &root)) != ERROR_SUCCESS) goto out;
 
-	// Snapshot all three values before replacing or removing a credential.
+	WCHAR target_key_id[FIDO_MAX_APPID_LEN];
+	if (!key) {
+		if (cert_fido_key_id_in_use(root, app)) {
+			if (wcslen(app) >= _countof(target_key_id)) goto out;
+			wcscpy_s(target_key_id, _countof(target_key_id), app);
+		} else if (!cert_fido_find_matching_key_id(root, app, id, id_len, target_key_id, _countof(target_key_id))) {
+			goto out;
+		}
+	} else if (expected) {
+		if (wcslen(app) >= _countof(target_key_id)) goto out;
+		wcscpy_s(target_key_id, _countof(target_key_id), app);
+	} else {
+		if (!cert_fido_pick_key_id(root, app, id, id_len, target_key_id, _countof(target_key_id))) goto out;
+	}
+
+	// Snapshot all four values before replacing or removing a credential.
 	fido_public_key_buffer_t old_key;
 	BYTE old_id[FIDO_MAX_CREDID_LEN];
 	DWORD old_verification;
+	WCHAR old_rpid[FIDO_MAX_APPID_LEN];
+	DWORD app_bytes = (DWORD)((wcslen(app) + 1) * sizeof(WCHAR));
 	struct {
 		LPCWSTR name;
 		DWORD type, flags;
@@ -504,12 +631,13 @@ BOOL cert_fido_update_cache(LPCWSTR sid, LPCWSTR app, const fido_public_key_buff
 		{ L"CredIdBlobs", REG_BINARY, RRF_RT_REG_BINARY, id, id_len, old_id, sizeof(old_id) },
 		{ L"UserVerification", REG_DWORD, RRF_RT_REG_DWORD, &verification, sizeof(verification),
 			&old_verification, sizeof(old_verification) },
+		{ L"RpIds", REG_SZ, RRF_RT_REG_SZ, app, app_bytes, old_rpid, sizeof(old_rpid) },
 	};
 	for (BOOL confirmed = FALSE; ; confirmed = TRUE) {
 		for (size_t i = 0; i < _countof(values); i++) {
 			BYTE now[FIDO_MAX_CREDID_LEN];
 			DWORD size = confirmed ? sizeof(now) : values[i].old_len;
-			LSTATUS rc = RegGetValueW(root, values[i].name, app, values[i].flags, NULL,
+			LSTATUS rc = RegGetValueW(root, values[i].name, target_key_id, values[i].flags, NULL,
 				confirmed ? now : values[i].old, &size);
 			BOOL present = rc == ERROR_SUCCESS;
 			if (!present && rc != ERROR_FILE_NOT_FOUND && rc != ERROR_PATH_NOT_FOUND) goto out;
@@ -537,16 +665,20 @@ BOOL cert_fido_update_cache(LPCWSTR sid, LPCWSTR app, const fido_public_key_buff
 	// Restore completed changes if a later value cannot be written.
 	for (size_t i = 0; i < _countof(values); i++) {
 		if (!key && !values[i].present) continue;
-		LSTATUS rc = key ? RegSetKeyValueW(root, values[i].name, app, values[i].type, values[i].data, values[i].len) :
-			RegDeleteKeyValueW(root, values[i].name, app);
+		LSTATUS rc = key ? RegSetKeyValueW(root, values[i].name, target_key_id, values[i].type, values[i].data, values[i].len) :
+			RegDeleteKeyValueW(root, values[i].name, target_key_id);
 		if (rc == ERROR_SUCCESS) continue;
 		while (i-- > 0) {
 			if (values[i].present)
-				RegSetKeyValueW(root, values[i].name, app, values[i].type, values[i].old, values[i].old_len);
+				RegSetKeyValueW(root, values[i].name, target_key_id, values[i].type, values[i].old, values[i].old_len);
 			else
-				RegDeleteKeyValueW(root, values[i].name, app);
+				RegDeleteKeyValueW(root, values[i].name, target_key_id);
 		}
 		goto out;
+	}
+	if (out_key_id && out_key_id_len > 0) {
+		if (wcslen(target_key_id) >= out_key_id_len) goto out;
+		wcscpy_s(out_key_id, out_key_id_len, target_key_id);
 	}
 	success = TRUE;
 
@@ -554,6 +686,12 @@ out:
 	if (root) RegCloseKey(root);
 	if (mutex) cert_fido_cache_unlock(mutex);
 	return success;
+}
+
+BOOL cert_fido_update_cache(LPCWSTR sid, LPCWSTR app, const fido_public_key_buffer_t *key, DWORD key_len,
+	const BYTE *id, DWORD id_len, DWORD verification, const CRYPT_DATA_BLOB *expected)
+{
+	return cert_fido_update_cache_ex(sid, app, key, key_len, id, id_len, verification, expected, NULL, 0);
 }
 
 static BOOL cert_portable_copy_to_new_file(HKEY hSrc, LPCWSTR sPath)
