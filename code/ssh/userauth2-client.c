@@ -720,6 +720,49 @@ static void ssh2_userauth_process_queue(PacketProtocolLayer *ppl)
     if (s->tryagent && agent_exists()) {
         ppl_logevent("Pageant is running. Requesting keys.");
 
+        {
+            ptrlen bind_hostkey, bind_session_id, bind_sig;
+            if (ssh2_transport_get_session_bind_info(
+                    s->transport_layer, &bind_hostkey, &bind_session_id,
+                    &bind_sig)) {
+                strbuf *request = ssh2_agent_build_session_bind(
+                    bind_hostkey, bind_session_id, bind_sig, false);
+                ssh2_userauth_agent_query(s, request);
+                strbuf_free(request);
+                crWaitUntilV(!s->auth_agent_query);
+
+                if (!s->agent_response.ptr) {
+                    ppl_logevent("Agent did not respond to "
+                                 "session-bind@openssh.com; continuing");
+                } else {
+                    BinarySource bsrc[1];
+                    BinarySource_BARE_INIT_PL(bsrc, s->agent_response);
+                    get_uint32(bsrc); /* skip length field */
+                    unsigned char reply_type = get_byte(bsrc);
+                    if (get_err(bsrc)) {
+                        ppl_logevent("Agent returned malformed response to "
+                                     "session-bind@openssh.com; continuing");
+                    } else if (reply_type == SSH_AGENT_SUCCESS) {
+                        ppl_logevent("Bound SSH agent session to host key");
+                    } else if (reply_type == SSH_AGENT_FAILURE) {
+                        ppl_logevent("Agent does not support "
+                                     "session-bind@openssh.com; continuing");
+                    } else {
+                        ppl_logevent("Agent rejected "
+                                     "session-bind@openssh.com (code %u); "
+                                     "disabling agent authentication",
+                                     (unsigned)reply_type);
+                        ppl_printf("SSH agent refused session binding.\r\n");
+                        s->done_agent = true;
+                        goto done_agent_query;
+                    }
+                }
+            } else {
+                ppl_logevent("Skipping agent session-bind "
+                             "(no hostkey signature available)");
+            }
+        }
+
 #ifdef PUTTY_CAC
         if (s->ppl.bpp->server_sig_algs) {
             strbuf *request = strbuf_new_for_agent_query();

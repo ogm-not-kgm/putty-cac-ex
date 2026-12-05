@@ -1490,6 +1490,11 @@ void *x11_dehexify(ptrlen hex, int *outlen);
 bool x11_parse_ip(const char *addr_string, unsigned long *ip);
 
 Channel *agentf_new(SshChannel *c);
+Channel *agentf_new_bound(
+    SshChannel *c, LogContext *logctx,
+    ptrlen hostkey, ptrlen session_id, ptrlen sig);
+strbuf *ssh2_agent_build_session_bind(
+    ptrlen hostkey, ptrlen session_id, ptrlen sig, bool is_forwarding);
 
 bool dh_is_gex(const ssh_kex *kex);
 dh_ctx *dh_setup_group(const ssh_kex *kex);
@@ -1897,6 +1902,7 @@ enum {
 #define SSH2_AGENTC_REMOVE_ALL_IDENTITIES       19
 #define SSH2_AGENTC_EXTENSION                   27
 #define SSH_AGENT_EXTENSION_FAILURE             28
+#define SSH_AGENT_SESSION_BIND_EXT              "session-bind@openssh.com"
 
 /*
  * Assorted other SSH-related enumerations.

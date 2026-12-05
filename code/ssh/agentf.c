@@ -11,15 +11,69 @@
 #include "pageant.h"
 #include "channel.h"
 
+typedef enum {
+    AF_BIND_NONE = 0,
+    AF_BIND_UNSENT,
+    AF_BIND_PENDING,
+    AF_BIND_DONE,
+    AF_BIND_FAILED
+} AgentfBindState;
+
 typedef struct agentf {
     SshChannel *c;
+    LogContext *logctx;
     bufchain inbuffer;
     agent_pending_query *pending;
     bool input_wanted;
     bool rcvd_eof;
 
+    bool stream_mode;
+    Socket *s;
+    Plug plug;
+    AgentfBindState bind_state;
+    strbuf *bind_reply;
+    strbuf *bind_hostkey;
+    strbuf *bind_session_id;
+    strbuf *bind_sig;
+
     Channel chan;
 } agentf;
+
+static void agentf_free_bind_params(agentf *af)
+{
+    if (af->bind_hostkey) {
+        strbuf_free(af->bind_hostkey);
+        af->bind_hostkey = NULL;
+    }
+    if (af->bind_session_id) {
+        strbuf_free(af->bind_session_id);
+        af->bind_session_id = NULL;
+    }
+    if (af->bind_sig) {
+        strbuf_free(af->bind_sig);
+        af->bind_sig = NULL;
+    }
+}
+
+/*
+ * Close the channel due to a session-bind failure. Callers must not
+ * dereference `af` after this returns because sshfwd_initiate_close()
+ * may free the channel synchronously.
+ */
+static void agentf_fail_close(agentf *af, const char *reason)
+{
+    af->bind_state = AF_BIND_FAILED;
+    if (af->s) {
+        sk_close(af->s);
+        af->s = NULL;
+    }
+    if (af->bind_reply) {
+        strbuf_free(af->bind_reply);
+        af->bind_reply = NULL;
+    }
+    agentf_free_bind_params(af);
+    sshfwd_initiate_close(af->c, reason);
+}
 
 static void agentf_got_response(agentf *af, void *reply, int replylen)
 {
@@ -36,8 +90,55 @@ static void agentf_got_response(agentf *af, void *reply, int replylen)
 }
 
 static void agentf_callback(void *vctx, void *reply, int replylen);
+static void agentf_bind_callback(void *vctx, void *reply, int replylen);
 
-static void agentf_try_forward(agentf *af)
+static bool agentf_handle_bind_reply(agentf *af, void *reply, int replylen)
+{
+    af->pending = NULL;
+    agentf_free_bind_params(af);
+
+    if (!reply || replylen < 5) {
+        logevent(af->logctx,
+                 "Agent did not respond to session-bind@openssh.com on "
+                 "forwarded channel; closing channel");
+        agentf_fail_close(af, "Agent failed to respond to session-bind");
+        return false;
+    }
+
+    BinarySource src[1];
+    BinarySource_BARE_INIT(src, reply, replylen);
+    uint32_t msglen = get_uint32(src);
+    unsigned char reply_type = get_byte(src);
+    if (get_err(src) || msglen < 1 || msglen > AGENT_MAX_MSGLEN - 4) {
+        logevent(af->logctx,
+                 "Agent returned malformed session-bind@openssh.com reply on "
+                 "forwarded channel; closing channel");
+        agentf_fail_close(af, "Agent session-bind protocol error");
+        return false;
+    }
+
+    if (reply_type == SSH_AGENT_SUCCESS) {
+        logevent(af->logctx,
+                 "Bound forwarded SSH agent channel to host key");
+        af->bind_state = AF_BIND_DONE;
+        return true;
+    }
+    if (reply_type == SSH_AGENT_FAILURE) {
+        logevent(af->logctx,
+                 "Agent does not support session-bind@openssh.com on "
+                 "forwarded channel; continuing");
+        af->bind_state = AF_BIND_DONE;
+        return true;
+    }
+
+    logeventf(af->logctx,
+              "Agent rejected session-bind@openssh.com on forwarded channel "
+              "(code %u); closing channel", (unsigned)reply_type);
+    agentf_fail_close(af, "Agent rejected session-bind");
+    return false;
+}
+
+static bool agentf_try_forward(agentf *af)
 {
     size_t datalen, length;
     strbuf *message;
@@ -45,12 +146,34 @@ static void agentf_try_forward(agentf *af)
     void *reply;
     int replylen;
 
+    if (af->bind_state == AF_BIND_FAILED)
+        return true;
+
     /*
      * Don't try to parallelise agent requests. Wait for each one to
      * return before attempting the next.
      */
     if (af->pending)
-        return;
+        return true;
+
+    if (af->bind_state == AF_BIND_UNSENT) {
+        strbuf *req = ssh2_agent_build_session_bind(
+            ptrlen_from_strbuf(af->bind_hostkey),
+            ptrlen_from_strbuf(af->bind_session_id),
+            ptrlen_from_strbuf(af->bind_sig), true);
+        af->bind_state = AF_BIND_PENDING;
+        af->pending = agent_query(
+            req, &reply, &replylen, agentf_bind_callback, af);
+        strbuf_free(req);
+
+        if (af->pending)
+            return true;
+
+        bool alive = agentf_handle_bind_reply(af, reply, replylen);
+        sfree(reply);
+        if (!alive)
+            return false;
+    }
 
     /*
      * If the outgoing side of the channel connection is currently
@@ -61,7 +184,7 @@ static void agentf_try_forward(agentf *af)
      * sending too many more requests.
      */
     if (!af->input_wanted)
-        return;
+        return true;
 
     while (1) {
         /*
@@ -85,7 +208,7 @@ static void agentf_try_forward(agentf *af)
              */
             agentf_got_response(af, NULL, 0);
             sshfwd_write_eof(af->c);
-            return;
+            return true;
         }
 
         if (length > datalen - 4)
@@ -101,7 +224,7 @@ static void agentf_try_forward(agentf *af)
         strbuf_free(message);
 
         if (af->pending)
-            return;   /* agent_query promised to reply in due course */
+            return true;   /* agent_query promised to reply in due course */
 
         /*
          * If the agent gave us an answer immediately, pass it
@@ -125,6 +248,8 @@ static void agentf_try_forward(agentf *af)
      */
     if (af->rcvd_eof)
         sshfwd_write_eof(af->c);
+
+    return true;
 }
 
 static void agentf_callback(void *vctx, void *reply, int replylen)
@@ -140,6 +265,129 @@ static void agentf_callback(void *vctx, void *reply, int replylen)
      */
     agentf_try_forward(af);
 }
+
+static void agentf_bind_callback(void *vctx, void *reply, int replylen)
+{
+    agentf *af = (agentf *)vctx;
+
+    bool alive = agentf_handle_bind_reply(af, reply, replylen);
+    sfree(reply);
+    if (alive)
+        agentf_try_forward(af);
+}
+
+static void agentf_plug_closing(Plug *plug, PlugCloseType type,
+                                const char *error_msg)
+{
+    agentf *af = container_of(plug, agentf, plug);
+
+    if (af->bind_state == AF_BIND_FAILED)
+        return;
+
+    if (af->bind_state == AF_BIND_PENDING) {
+        logeventf(af->logctx,
+                  "Agent closed connection during session-bind%s%s",
+                  error_msg ? ": " : "", error_msg ? error_msg : "");
+        agentf_fail_close(
+            af, error_msg ? error_msg :
+            "Agent closed connection during session-bind");
+        return;
+    }
+
+    if (type != PLUGCLOSE_NORMAL) {
+        sshfwd_initiate_close(af->c, error_msg);
+    } else {
+        sshfwd_write_eof(af->c);
+    }
+}
+
+static void agentf_plug_receive(Plug *plug, int urgent,
+                                const char *data, size_t len)
+{
+    agentf *af = container_of(plug, agentf, plug);
+
+    if (len == 0 || af->bind_state == AF_BIND_FAILED)
+        return;
+
+    if (af->bind_state == AF_BIND_DONE) {
+        sshfwd_write(af->c, data, len);
+        return;
+    }
+
+    assert(af->bind_state == AF_BIND_PENDING);
+    put_data(af->bind_reply, data, len);
+
+    if (af->bind_reply->len < 4)
+        return;
+
+    uint32_t msglen = GET_32BIT_MSB_FIRST(af->bind_reply->u);
+    if (msglen == 0 || msglen > AGENT_MAX_MSGLEN - 4) {
+        logevent(af->logctx,
+                 "Agent returned malformed session-bind@openssh.com frame "
+                 "length; closing channel");
+        agentf_fail_close(af, "Agent session-bind protocol error");
+        return;
+    }
+
+    size_t frame_len = 4 + (size_t)msglen;
+    if (af->bind_reply->len < frame_len)
+        return;
+
+    unsigned char reply_type = af->bind_reply->u[4];
+    if (reply_type != SSH_AGENT_SUCCESS && reply_type != SSH_AGENT_FAILURE) {
+        logeventf(af->logctx,
+                  "Agent rejected session-bind@openssh.com on forwarded "
+                  "channel (code %u); closing channel",
+                  (unsigned)reply_type);
+        agentf_fail_close(af, "Agent rejected session-bind");
+        return;
+    }
+
+    if (reply_type == SSH_AGENT_SUCCESS) {
+        logevent(af->logctx,
+                 "Bound forwarded SSH agent channel to host key");
+    } else {
+        logevent(af->logctx,
+                 "Agent does not support session-bind@openssh.com on "
+                 "forwarded channel; continuing");
+    }
+
+    af->bind_state = AF_BIND_DONE;
+    strbuf *reply = af->bind_reply;
+    af->bind_reply = NULL;
+
+    size_t backlog = 0;
+    while (bufchain_size(&af->inbuffer) > 0 && af->s) {
+        ptrlen chunk = bufchain_prefix(&af->inbuffer);
+        backlog = sk_write(af->s, chunk.ptr, chunk.len);
+        bufchain_consume(&af->inbuffer, chunk.len);
+    }
+    if (af->rcvd_eof && af->s)
+        sk_write_eof(af->s);
+    sshfwd_unthrottle(af->c, backlog);
+    if (!af->input_wanted && af->s)
+        sk_set_frozen(af->s, true);
+
+    if (reply->len > frame_len)
+        sshfwd_write(af->c, reply->u + frame_len, reply->len - frame_len);
+
+    strbuf_free(reply);
+}
+
+static void agentf_plug_sent(Plug *plug, size_t bufsize)
+{
+    agentf *af = container_of(plug, agentf, plug);
+
+    if (af->bind_state == AF_BIND_DONE)
+        sshfwd_unthrottle(af->c, bufsize);
+}
+
+static const PlugVtable agentf_plugvt = {
+    .log = nullplug_log,
+    .closing = agentf_plug_closing,
+    .receive = agentf_plug_receive,
+    .sent = agentf_plug_sent,
+};
 
 static void agentf_free(Channel *chan);
 static size_t agentf_send(Channel *chan, bool is_stderr, const void *, size_t);
@@ -172,16 +420,53 @@ static const ChannelVtable agentf_channelvt = {
     .request_response = chan_no_request_response,
 };
 
-Channel *agentf_new(SshChannel *c)
+static agentf *agentf_alloc_base(SshChannel *c, LogContext *logctx)
 {
     agentf *af = snew(agentf);
+    memset(af, 0, sizeof(*af));
     af->c = c;
+    af->logctx = logctx;
     af->chan.vt = &agentf_channelvt;
     af->chan.initial_fixed_window_size = 0;
-    af->rcvd_eof = false;
+    af->plug.vt = &agentf_plugvt;
     bufchain_init(&af->inbuffer);
-    af->pending = NULL;
     af->input_wanted = true;
+    return af;
+}
+
+Channel *agentf_new(SshChannel *c)
+{
+    agentf *af = agentf_alloc_base(c, NULL);
+    af->bind_state = AF_BIND_NONE;
+    return &af->chan;
+}
+
+Channel *agentf_new_bound(
+    SshChannel *c, LogContext *logctx,
+    ptrlen hostkey, ptrlen session_id, ptrlen sig)
+{
+    agentf *af = agentf_alloc_base(c, logctx);
+    Socket *skt = agent_connect(&af->plug);
+
+    if (!sk_socket_error(skt)) {
+        af->stream_mode = true;
+        af->s = skt;
+        af->bind_state = AF_BIND_PENDING;
+        af->bind_reply = strbuf_new();
+
+        strbuf *req = ssh2_agent_build_session_bind(
+            hostkey, session_id, sig, true);
+        sk_write(af->s, req->s, req->len);
+        strbuf_free(req);
+    } else {
+        sk_close(skt);
+        af->stream_mode = false;
+        af->bind_state = AF_BIND_UNSENT;
+        af->bind_hostkey = strbuf_dup(hostkey);
+        af->bind_session_id = strbuf_dup(session_id);
+        af->bind_sig = strbuf_dup(sig);
+    }
+
     return &af->chan;
 }
 
@@ -190,8 +475,13 @@ static void agentf_free(Channel *chan)
     assert(chan->vt == &agentf_channelvt);
     agentf *af = container_of(chan, agentf, chan);
 
+    if (af->s)
+        sk_close(af->s);
     if (af->pending)
         agent_cancel_query(af->pending);
+    if (af->bind_reply)
+        strbuf_free(af->bind_reply);
+    agentf_free_bind_params(af);
     bufchain_clear(&af->inbuffer);
     sfree(af);
 }
@@ -201,8 +491,20 @@ static size_t agentf_send(Channel *chan, bool is_stderr,
 {
     assert(chan->vt == &agentf_channelvt);
     agentf *af = container_of(chan, agentf, chan);
+
+    if (af->stream_mode) {
+        if (af->bind_state == AF_BIND_FAILED)
+            return 0;
+        if (af->bind_state == AF_BIND_PENDING) {
+            bufchain_add(&af->inbuffer, data, length);
+            return bufchain_size(&af->inbuffer);
+        }
+        return af->s ? sk_write(af->s, data, length) : 0;
+    }
+
     bufchain_add(&af->inbuffer, data, length);
-    agentf_try_forward(af);
+    if (!agentf_try_forward(af))
+        return 0;
 
     /*
      * We exert back-pressure on an agent forwarding client if and
@@ -222,6 +524,12 @@ static void agentf_send_eof(Channel *chan)
 
     af->rcvd_eof = true;
 
+    if (af->stream_mode) {
+        if (af->bind_state == AF_BIND_DONE && af->s)
+            sk_write_eof(af->s);
+        return;
+    }
+
     /* Call try_forward, which will respond to the EOF now if
      * appropriate, or wait until the queue of outstanding requests is
      * dealt with if not. */
@@ -239,6 +547,12 @@ static void agentf_set_input_wanted(Channel *chan, bool wanted)
     agentf *af = container_of(chan, agentf, chan);
 
     af->input_wanted = wanted;
+
+    if (af->stream_mode) {
+        if (af->bind_state == AF_BIND_DONE && af->s)
+            sk_set_frozen(af->s, !wanted);
+        return;
+    }
 
     /* Agent forwarding channels are buffer-managed by not asking the
      * agent questions if the SSH channel isn't accepting input. So if
