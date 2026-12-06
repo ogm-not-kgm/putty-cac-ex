@@ -11,6 +11,7 @@
 #include "pageant.h"
 #include "channel.h"
 
+#ifdef PUTTY_CAC
 typedef enum {
     AF_BIND_NONE = 0,
     AF_BIND_UNSENT,
@@ -18,15 +19,19 @@ typedef enum {
     AF_BIND_DONE,
     AF_BIND_FAILED
 } AgentfBindState;
+#endif
 
 typedef struct agentf {
     SshChannel *c;
+#ifdef PUTTY_CAC
     LogContext *logctx;
+#endif
     bufchain inbuffer;
     agent_pending_query *pending;
     bool input_wanted;
     bool rcvd_eof;
 
+#ifdef PUTTY_CAC
     bool stream_mode;
     Socket *s;
     Plug plug;
@@ -35,10 +40,12 @@ typedef struct agentf {
     strbuf *bind_hostkey;
     strbuf *bind_session_id;
     strbuf *bind_sig;
+#endif
 
     Channel chan;
 } agentf;
 
+#ifdef PUTTY_CAC
 static void agentf_free_bind_params(agentf *af)
 {
     if (af->bind_hostkey) {
@@ -57,7 +64,7 @@ static void agentf_free_bind_params(agentf *af)
 
 /*
  * Close the channel due to a session-bind failure. Callers must not
- * dereference `af` after this returns because sshfwd_initiate_close()
+ * dereference 'af' after this returns because sshfwd_initiate_close()
  * may free the channel synchronously.
  */
 static void agentf_fail_close(agentf *af, const char *reason)
@@ -74,6 +81,7 @@ static void agentf_fail_close(agentf *af, const char *reason)
     agentf_free_bind_params(af);
     sshfwd_initiate_close(af->c, reason);
 }
+#endif
 
 static void agentf_got_response(agentf *af, void *reply, int replylen)
 {
@@ -90,6 +98,7 @@ static void agentf_got_response(agentf *af, void *reply, int replylen)
 }
 
 static void agentf_callback(void *vctx, void *reply, int replylen);
+#ifdef PUTTY_CAC
 static void agentf_bind_callback(void *vctx, void *reply, int replylen);
 
 static bool agentf_handle_bind_reply(agentf *af, void *reply, int replylen)
@@ -109,7 +118,8 @@ static bool agentf_handle_bind_reply(agentf *af, void *reply, int replylen)
     BinarySource_BARE_INIT(src, reply, replylen);
     uint32_t msglen = get_uint32(src);
     unsigned char reply_type = get_byte(src);
-    if (get_err(src) || msglen < 1 || msglen > AGENT_MAX_MSGLEN - 4) {
+    if (get_err(src) || msglen < 1 || msglen > AGENT_MAX_MSGLEN - 4 ||
+        (size_t)replylen != 4 + (size_t)msglen) {
         logevent(af->logctx,
                  "Agent returned malformed session-bind@openssh.com reply on "
                  "forwarded channel; closing channel");
@@ -138,7 +148,34 @@ static bool agentf_handle_bind_reply(agentf *af, void *reply, int replylen)
     return false;
 }
 
-static bool agentf_try_forward(agentf *af)
+static bool agentf_try_bind(agentf *af)
+{
+    void *reply;
+    int replylen;
+
+    if (af->pending || af->bind_state != AF_BIND_UNSENT)
+        return true;
+
+    assert(af->bind_hostkey && af->bind_session_id && af->bind_sig);
+    strbuf *req = ssh2_agent_build_session_bind(
+        ptrlen_from_strbuf(af->bind_hostkey),
+        ptrlen_from_strbuf(af->bind_session_id),
+        ptrlen_from_strbuf(af->bind_sig), true);
+    af->bind_state = AF_BIND_PENDING;
+    af->pending = agent_query(
+        req, &reply, &replylen, agentf_bind_callback, af);
+    strbuf_free(req);
+
+    if (af->pending)
+        return true;
+
+    bool alive = agentf_handle_bind_reply(af, reply, replylen);
+    sfree(reply);
+    return alive;
+}
+#endif
+
+static void agentf_try_forward(agentf *af)
 {
     size_t datalen, length;
     strbuf *message;
@@ -146,34 +183,17 @@ static bool agentf_try_forward(agentf *af)
     void *reply;
     int replylen;
 
+#ifdef PUTTY_CAC
     if (af->bind_state == AF_BIND_FAILED)
-        return true;
+        return;
+#endif
 
     /*
      * Don't try to parallelise agent requests. Wait for each one to
      * return before attempting the next.
      */
     if (af->pending)
-        return true;
-
-    if (af->bind_state == AF_BIND_UNSENT) {
-        strbuf *req = ssh2_agent_build_session_bind(
-            ptrlen_from_strbuf(af->bind_hostkey),
-            ptrlen_from_strbuf(af->bind_session_id),
-            ptrlen_from_strbuf(af->bind_sig), true);
-        af->bind_state = AF_BIND_PENDING;
-        af->pending = agent_query(
-            req, &reply, &replylen, agentf_bind_callback, af);
-        strbuf_free(req);
-
-        if (af->pending)
-            return true;
-
-        bool alive = agentf_handle_bind_reply(af, reply, replylen);
-        sfree(reply);
-        if (!alive)
-            return false;
-    }
+        return;
 
     /*
      * If the outgoing side of the channel connection is currently
@@ -184,7 +204,7 @@ static bool agentf_try_forward(agentf *af)
      * sending too many more requests.
      */
     if (!af->input_wanted)
-        return true;
+        return;
 
     while (1) {
         /*
@@ -208,7 +228,7 @@ static bool agentf_try_forward(agentf *af)
              */
             agentf_got_response(af, NULL, 0);
             sshfwd_write_eof(af->c);
-            return true;
+            return;
         }
 
         if (length > datalen - 4)
@@ -224,7 +244,7 @@ static bool agentf_try_forward(agentf *af)
         strbuf_free(message);
 
         if (af->pending)
-            return true;   /* agent_query promised to reply in due course */
+            return;   /* agent_query promised to reply in due course */
 
         /*
          * If the agent gave us an answer immediately, pass it
@@ -248,8 +268,6 @@ static bool agentf_try_forward(agentf *af)
      */
     if (af->rcvd_eof)
         sshfwd_write_eof(af->c);
-
-    return true;
 }
 
 static void agentf_callback(void *vctx, void *reply, int replylen)
@@ -266,6 +284,7 @@ static void agentf_callback(void *vctx, void *reply, int replylen)
     agentf_try_forward(af);
 }
 
+#ifdef PUTTY_CAC
 static void agentf_bind_callback(void *vctx, void *reply, int replylen)
 {
     agentf *af = (agentf *)vctx;
@@ -315,10 +334,15 @@ static void agentf_plug_receive(Plug *plug, int urgent,
     }
 
     assert(af->bind_state == AF_BIND_PENDING);
-    put_data(af->bind_reply, data, len);
-
-    if (af->bind_reply->len < 4)
-        return;
+    if (af->bind_reply->len < 4) {
+        size_t need = 4 - af->bind_reply->len;
+        size_t take = len < need ? len : need;
+        put_data(af->bind_reply, data, take);
+        data += take;
+        len -= take;
+        if (af->bind_reply->len < 4)
+            return;
+    }
 
     uint32_t msglen = GET_32BIT_MSB_FIRST(af->bind_reply->u);
     if (msglen == 0 || msglen > AGENT_MAX_MSGLEN - 4) {
@@ -330,8 +354,15 @@ static void agentf_plug_receive(Plug *plug, int urgent,
     }
 
     size_t frame_len = 4 + (size_t)msglen;
-    if (af->bind_reply->len < frame_len)
-        return;
+    if (af->bind_reply->len < frame_len) {
+        size_t need = frame_len - af->bind_reply->len;
+        size_t take = len < need ? len : need;
+        put_data(af->bind_reply, data, take);
+        data += take;
+        len -= take;
+        if (af->bind_reply->len < frame_len)
+            return;
+    }
 
     unsigned char reply_type = af->bind_reply->u[4];
     if (reply_type != SSH_AGENT_SUCCESS && reply_type != SSH_AGENT_FAILURE) {
@@ -353,7 +384,7 @@ static void agentf_plug_receive(Plug *plug, int urgent,
     }
 
     af->bind_state = AF_BIND_DONE;
-    strbuf *reply = af->bind_reply;
+    strbuf_free(af->bind_reply);
     af->bind_reply = NULL;
 
     size_t backlog = 0;
@@ -368,10 +399,8 @@ static void agentf_plug_receive(Plug *plug, int urgent,
     if (!af->input_wanted && af->s)
         sk_set_frozen(af->s, true);
 
-    if (reply->len > frame_len)
-        sshfwd_write(af->c, reply->u + frame_len, reply->len - frame_len);
-
-    strbuf_free(reply);
+    if (len > 0)
+        sshfwd_write(af->c, data, len);
 }
 
 static void agentf_plug_sent(Plug *plug, size_t bufsize)
@@ -388,6 +417,7 @@ static const PlugVtable agentf_plugvt = {
     .receive = agentf_plug_receive,
     .sent = agentf_plug_sent,
 };
+#endif
 
 static void agentf_free(Channel *chan);
 static size_t agentf_send(Channel *chan, bool is_stderr, const void *, size_t);
@@ -420,6 +450,7 @@ static const ChannelVtable agentf_channelvt = {
     .request_response = chan_no_request_response,
 };
 
+#ifdef PUTTY_CAC
 static agentf *agentf_alloc_base(SshChannel *c, LogContext *logctx)
 {
     agentf *af = snew(agentf);
@@ -469,19 +500,37 @@ Channel *agentf_new_bound(
 
     return &af->chan;
 }
+#else
+Channel *agentf_new(SshChannel *c)
+{
+    agentf *af = snew(agentf);
+    af->c = c;
+    af->chan.vt = &agentf_channelvt;
+    af->chan.initial_fixed_window_size = 0;
+    af->rcvd_eof = false;
+    bufchain_init(&af->inbuffer);
+    af->pending = NULL;
+    af->input_wanted = true;
+    return &af->chan;
+}
+#endif
 
 static void agentf_free(Channel *chan)
 {
     assert(chan->vt == &agentf_channelvt);
     agentf *af = container_of(chan, agentf, chan);
 
+#ifdef PUTTY_CAC
     if (af->s)
         sk_close(af->s);
+#endif
     if (af->pending)
         agent_cancel_query(af->pending);
+#ifdef PUTTY_CAC
     if (af->bind_reply)
         strbuf_free(af->bind_reply);
     agentf_free_bind_params(af);
+#endif
     bufchain_clear(&af->inbuffer);
     sfree(af);
 }
@@ -492,6 +541,7 @@ static size_t agentf_send(Channel *chan, bool is_stderr,
     assert(chan->vt == &agentf_channelvt);
     agentf *af = container_of(chan, agentf, chan);
 
+#ifdef PUTTY_CAC
     if (af->stream_mode) {
         if (af->bind_state == AF_BIND_FAILED)
             return 0;
@@ -501,10 +551,14 @@ static size_t agentf_send(Channel *chan, bool is_stderr,
         }
         return af->s ? sk_write(af->s, data, length) : 0;
     }
+#endif
 
     bufchain_add(&af->inbuffer, data, length);
-    if (!agentf_try_forward(af))
+#ifdef PUTTY_CAC
+    if (!agentf_try_bind(af))
         return 0;
+#endif
+    agentf_try_forward(af);
 
     /*
      * We exert back-pressure on an agent forwarding client if and
@@ -524,11 +578,16 @@ static void agentf_send_eof(Channel *chan)
 
     af->rcvd_eof = true;
 
+#ifdef PUTTY_CAC
     if (af->stream_mode) {
         if (af->bind_state == AF_BIND_DONE && af->s)
             sk_write_eof(af->s);
         return;
     }
+
+    if (!agentf_try_bind(af))
+        return;
+#endif
 
     /* Call try_forward, which will respond to the EOF now if
      * appropriate, or wait until the queue of outstanding requests is
@@ -548,16 +607,23 @@ static void agentf_set_input_wanted(Channel *chan, bool wanted)
 
     af->input_wanted = wanted;
 
+#ifdef PUTTY_CAC
     if (af->stream_mode) {
         if (af->bind_state == AF_BIND_DONE && af->s)
             sk_set_frozen(af->s, !wanted);
         return;
     }
+#endif
 
     /* Agent forwarding channels are buffer-managed by not asking the
      * agent questions if the SSH channel isn't accepting input. So if
      * it's started again, we should ask a question if we have one
      * pending.. */
-    if (wanted)
+    if (wanted) {
+#ifdef PUTTY_CAC
+        if (!agentf_try_bind(af))
+            return;
+#endif
         agentf_try_forward(af);
+    }
 }

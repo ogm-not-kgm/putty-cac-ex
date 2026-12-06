@@ -94,3 +94,14 @@ Integrated `putty-d2ddw/patch/d2ddw.diff` (Direct2D / DirectWrite rendering and 
   - `packager/build.ps1`: Added `puttyimp` / `puttyimp.exe` to `$MasterTargets` and `$ExpectedExeNames`.
 - **Version update (`0.85.3+rv20260820.d2ddw20261206.p3`)**:
   - `code/version.h`: Updated `RELEASE` / `TEXTVER` to `0.85.3+rv20260820.d2ddw20261206.p3` and `BINARY_VERSION` to `0,85,3,4` (keeping `SSHVER` as `-Release-0.85-3`).
+
+## `0.85.3+rv20260820.d2ddw20261207.p4` (2026-12-07)
+- **Upstream `#ifdef PUTTY_CAC` guard alignment for `session-bind@openssh.com`**:
+  - Wrapped all `session-bind@openssh.com` client/forwarding/test additions across `code/CMakeLists.txt` (`if(PUTTY_CAC)`), `code/ssh.h`, `code/ssh/common.c`, `code/ssh/transport2.{h,c}`, `code/ssh/kex2-client.c`, `code/ssh/ppl.h`, `code/ssh/connection2.{h,c}`, `code/ssh/connection2-client.c`, `code/ssh/ssh.c`, `code/ssh/agentf.c`, and `code/ssh/userauth2-client.c` inside `#ifdef PUTTY_CAC` / `if(PUTTY_CAC)` so `PUTTY_CAC=OFF` matches upstream PuTTY behavior.
+- **SEI CERT C hardening for `session-bind@openssh.com`**:
+  - `code/ssh/agentf.c`: Validated exact frame length (`replylen == 4 + msglen`) in `agentf_handle_bind_reply()`, bounded `bind_reply` allocation using header-first streaming in `agentf_plug_receive()`, extracted `agentf_try_bind()` to keep `agentf_try_forward()` `void`, and normalized comment formatting.
+  - `code/ssh/userauth2-client.c`: Validated exact `msglen` / response length for `session-bind` replies, bounded `agent_sock_reply` header-first streaming in `ssh2_userauth_agent_receive()`, enforced `5 <= req->len <= AGENT_MAX_MSGLEN` before `sk_write()` in `ssh2_userauth_agent_query()`, and extracted `ssh2_userauth_send_session_bind()` so no locals cross `crWaitUntilV`.
+  - `code/ssh/transport2.c`, `code/ssh/connection2.c`: Added NULL parameter guards in `ssh2_transport_get_session_bind_info()` and `assert(conn && conn->vt == &ssh2_connection_vtable)` in `ssh2_connection_set_transport_layer()`.
+  - `code/test/test_session_bind.c`: Normalized byte arrays to `unsigned char`, removed `g_` prefixes, and added tests for malformed oversized stream chunks and truncated/trailing fallback replies.
+- **Version update (`0.85.3+rv20260820.d2ddw20261207.p4`)**:
+  - `code/version.h`: Updated `RELEASE` / `TEXTVER` to `0.85.3+rv20260820.d2ddw20261207.p4` and `BINARY_VERSION` to `0,85,3,5` (keeping `SSHVER` as `-Release-0.85-3`).

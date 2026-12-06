@@ -194,10 +194,12 @@ static void ssh2_transport_free(PacketProtocolLayer *ppl)
     sfree(s->server_greeting);
     sfree(s->keystr);
     strbuf_free(s->hostkeyblob);
+#ifdef PUTTY_CAC
     if (s->initial_hostkey_blob)
         strbuf_free(s->initial_hostkey_blob);
     if (s->initial_kex_sig)
         strbuf_free(s->initial_kex_sig);
+#endif
     {
         host_ca *hca;
         while ( (hca = delpos234(s->host_cas, 0)) )
@@ -2350,11 +2352,12 @@ ptrlen ssh2_transport_get_session_id(PacketProtocolLayer *ppl)
     return make_ptrlen(s->session_id, s->session_id_len);
 }
 
+#ifdef PUTTY_CAC
 bool ssh2_transport_get_session_bind_info(
     PacketProtocolLayer *ppl,
     ptrlen *hostkey, ptrlen *session_id, ptrlen *sig)
 {
-    if (!ppl)
+    if (!ppl || !hostkey || !session_id || !sig)
         return false;
 
     assert(ppl->vt == &ssh2_transport_vtable);
@@ -2370,6 +2373,7 @@ bool ssh2_transport_get_session_bind_info(
     *sig = ptrlen_from_strbuf(s->initial_kex_sig);
     return true;
 }
+#endif
 
 void ssh2_transport_notify_auth_done(PacketProtocolLayer *ppl)
 {

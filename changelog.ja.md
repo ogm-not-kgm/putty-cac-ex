@@ -109,3 +109,14 @@
   - `packager/build.ps1`: `$MasterTargets` と `$ExpectedExeNames` に `puttyimp` / `puttyimp.exe` を追加。
 - **バージョン更新 (`0.85.3+rv20260820.d2ddw20261206.p3`)**:
   - `code/version.h`: `RELEASE` / `TEXTVER` を `0.85.3+rv20260820.d2ddw20261206.p3`、`BINARY_VERSION` を `0,85,3,4` に更新（`SSHVER` は `-Release-0.85-3` を維持）。
+
+## `0.85.3+rv20260820.d2ddw20261207.p4` (2026-12-07)
+- **`session-bind@openssh.com` 実装の `#ifdef PUTTY_CAC` ガード統一**:
+  - fork 元（`NoMoreFood/putty-cac`）の本家 PuTTY 追従方針に合わせ、`code/CMakeLists.txt`（`if(PUTTY_CAC)`）・`code/ssh.h`・`code/ssh/common.c`・`code/ssh/transport2.{h,c}`・`code/ssh/kex2-client.c`・`code/ssh/ppl.h`・`code/ssh/connection2.{h,c}`・`code/ssh/connection2-client.c`・`code/ssh/ssh.c`・`code/ssh/agentf.c`・`code/ssh/userauth2-client.c` の関連変更をすべて `#ifdef PUTTY_CAC` 内に統一し、`PUTTY_CAC=OFF` 時に本家と同一挙動となるよう整理。
+- **`session-bind@openssh.com` の SEI CERT C 準拠ハードニング**:
+  - `code/ssh/agentf.c`: `agentf_handle_bind_reply()` で実応答長との完全一致（`replylen == 4 + msglen`）を検証し、`agentf_plug_receive()` をヘッダ先読みによる上限付きフレーミングへ変更。`agentf_try_bind()` を分離して `agentf_try_forward()` を `void` のまま維持。
+  - `code/ssh/userauth2-client.c`: `session-bind` 応答の `msglen`・実長一致検証を追加し、`ssh2_userauth_agent_receive()` をヘッダ先読みによる上限付きフレーミングへ変更、`ssh2_userauth_agent_query()` の永続ソケット送信前 `5 <= req->len <= AGENT_MAX_MSGLEN` チェックを追加。さらに `ssh2_userauth_send_session_bind()` を分離してコルーチン `crWaitUntilV` を跨ぐローカル変数を排除。
+  - `code/ssh/transport2.c`, `code/ssh/connection2.c`: `ssh2_transport_get_session_bind_info()` の出力ポインタ NULL ガードおよび `ssh2_connection_set_transport_layer()` の vtable `assert` を追加。
+  - `code/test/test_session_bind.c`: プロトコル配列を `unsigned char` に統一、テスト用変数の `g_` 接頭辞を除去し、不正長チャンク・切り詰め応答・余剰バイト応答のテストケースを追加。
+- **バージョン更新 (`0.85.3+rv20260820.d2ddw20261207.p4`)**:
+  - `code/version.h`: `RELEASE` / `TEXTVER` を `0.85.3+rv20260820.d2ddw20261207.p4`、`BINARY_VERSION` を `0,85,3,5` に更新（`SSHVER` は `-Release-0.85-3` を維持）。

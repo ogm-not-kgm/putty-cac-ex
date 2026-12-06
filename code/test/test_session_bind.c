@@ -117,16 +117,16 @@ static const SocketVtable mock_sockvt = {
     .endpoint_info = mock_endpoint_info,
 };
 
-static MockSocket g_mock_sock;
+static MockSocket mock_sock;
 
 static void mock_sock_reset(const char *err)
 {
-    if (g_mock_sock.written)
-        strbuf_free(g_mock_sock.written);
-    memset(&g_mock_sock, 0, sizeof(g_mock_sock));
-    g_mock_sock.sock.vt = &mock_sockvt;
-    g_mock_sock.error_str = err;
-    g_mock_sock.written = strbuf_new();
+    if (mock_sock.written)
+        strbuf_free(mock_sock.written);
+    memset(&mock_sock, 0, sizeof(mock_sock));
+    mock_sock.sock.vt = &mock_sockvt;
+    mock_sock.error_str = err;
+    mock_sock.written = strbuf_new();
 }
 
 /* ----------------------------------------------------------------------
@@ -214,25 +214,27 @@ static void mock_sc_free(MockSshChannel *msc)
 typedef struct MockQueryRecord {
     strbuf *queries[8];
     size_t nqueries;
+    uint32_t reply_msglen[8];
     unsigned char reply_codes[8];
+    bool reply_trailing[8];
     size_t reply_idx;
 } MockQueryRecord;
 
-static MockQueryRecord g_mock_queries;
+static MockQueryRecord mock_queries;
 
 static void mock_queries_reset(void)
 {
-    for (size_t i = 0; i < g_mock_queries.nqueries; i++)
-        strbuf_free(g_mock_queries.queries[i]);
-    memset(&g_mock_queries, 0, sizeof(g_mock_queries));
+    for (size_t i = 0; i < mock_queries.nqueries; i++)
+        strbuf_free(mock_queries.queries[i]);
+    memset(&mock_queries, 0, sizeof(mock_queries));
 }
 
 bool agent_exists(void) { return true; }
 
 Socket *agent_connect(Plug *plug)
 {
-    g_mock_sock.plug = plug;
-    return &g_mock_sock.sock;
+    mock_sock.plug = plug;
+    return &mock_sock.sock;
 }
 
 void agent_cancel_query(agent_pending_query *pq) {}
@@ -242,19 +244,29 @@ agent_pending_query *agent_query(
     void (*callback)(void *, void *, int), void *callback_ctx)
 {
     strbuf_finalise_agent_query(query);
-    assert(g_mock_queries.nqueries < lenof(g_mock_queries.queries));
-    g_mock_queries.queries[g_mock_queries.nqueries++] =
+    assert(mock_queries.nqueries < lenof(mock_queries.queries));
+    mock_queries.queries[mock_queries.nqueries++] =
         strbuf_dup(ptrlen_from_strbuf(query));
 
+    uint32_t msglen = 1;
     unsigned char code = SSH_AGENT_FAILURE;
-    if (g_mock_queries.reply_idx < lenof(g_mock_queries.reply_codes))
-        code = g_mock_queries.reply_codes[g_mock_queries.reply_idx++];
+    bool trailing = false;
+    if (mock_queries.reply_idx < lenof(mock_queries.reply_codes)) {
+        size_t idx = mock_queries.reply_idx++;
+        if (mock_queries.reply_msglen[idx] != 0)
+            msglen = mock_queries.reply_msglen[idx];
+        code = mock_queries.reply_codes[idx];
+        trailing = mock_queries.reply_trailing[idx];
+    }
 
-    unsigned char *buf = snewn(5, unsigned char);
-    PUT_32BIT_MSB_FIRST(buf, 1);
+    int len = trailing ? 6 : 5;
+    unsigned char *buf = snewn((size_t)len, unsigned char);
+    PUT_32BIT_MSB_FIRST(buf, msglen);
     buf[4] = code;
+    if (trailing)
+        buf[5] = 0xff;
     *out = buf;
-    *outlen = 5;
+    *outlen = len;
     return NULL;
 }
 
@@ -312,31 +324,33 @@ static void test_stream_bind_success(void)
     ptrlen sig = PTRLEN_LITERAL(TEST_SIG);
 
     msc->chan = agentf_new_bound(&msc->sc, NULL, hk, sid, sig);
-    assert(!g_mock_sock.closed);
-    size_t bind_len = g_mock_sock.written->len;
+    assert(!mock_sock.closed);
+    size_t bind_len = mock_sock.written->len;
     assert_is_session_bind_frame(
-        ptrlen_from_strbuf(g_mock_sock.written), hk, sid, sig, true);
+        ptrlen_from_strbuf(mock_sock.written), hk, sid, sig, true);
 
     /* Remote sends a request while bind reply is still pending */
     const unsigned char req[] = { 0, 0, 0, 1, SSH2_AGENTC_REQUEST_IDENTITIES };
     size_t backpressure = chan_send(msc->chan, false, req, sizeof(req));
     assert(backpressure == sizeof(req));
-    assert(g_mock_sock.written->len == bind_len);
+    assert(mock_sock.written->len == bind_len);
 
     /* Agent replies with SSH_AGENT_SUCCESS */
-    const char ack[] = { 0, 0, 0, 1, SSH_AGENT_SUCCESS };
-    plug_receive(g_mock_sock.plug, 0, ack, sizeof(ack));
+    const unsigned char ack[] = { 0, 0, 0, 1, SSH_AGENT_SUCCESS };
+    plug_receive(mock_sock.plug, 0, (const char *)ack, sizeof(ack));
 
     /* Bind ACK must NOT leak to remote; buffered request must flush */
     assert(msc->received->len == 0);
     assert(!msc->close_initiated);
     assert(msc->unthrottle_calls == 1);
-    assert(g_mock_sock.written->len == bind_len + sizeof(req));
-    assert(memcmp(g_mock_sock.written->u + bind_len, req, sizeof(req)) == 0);
+    assert(mock_sock.written->len == bind_len + sizeof(req));
+    assert(memcmp(mock_sock.written->u + bind_len, req, sizeof(req)) == 0);
 
     /* Subsequent traffic flows transparently */
-    const char ans[] = { 0, 0, 0, 5, SSH2_AGENT_IDENTITIES_ANSWER, 0, 0, 0, 0 };
-    plug_receive(g_mock_sock.plug, 0, ans, sizeof(ans));
+    const unsigned char ans[] = {
+        0, 0, 0, 5, SSH2_AGENT_IDENTITIES_ANSWER, 0, 0, 0, 0
+    };
+    plug_receive(mock_sock.plug, 0, (const char *)ans, sizeof(ans));
     assert(msc->received->len == sizeof(ans));
     assert(memcmp(msc->received->u, ans, sizeof(ans)) == 0);
 
@@ -351,18 +365,18 @@ static void test_stream_bind_legacy_failure(void)
     msc->chan = agentf_new_bound(
         &msc->sc, NULL, PTRLEN_LITERAL(TEST_HOSTKEY),
         PTRLEN_LITERAL(TEST_SESSID), PTRLEN_LITERAL(TEST_SIG));
-    size_t bind_len = g_mock_sock.written->len;
+    size_t bind_len = mock_sock.written->len;
 
     const unsigned char req[] = { 0, 0, 0, 1, SSH2_AGENTC_REQUEST_IDENTITIES };
     chan_send(msc->chan, false, req, sizeof(req));
 
     /* Legacy Pageant returns SSH_AGENT_FAILURE for unknown extension */
-    const char nak[] = { 0, 0, 0, 1, SSH_AGENT_FAILURE };
-    plug_receive(g_mock_sock.plug, 0, nak, sizeof(nak));
+    const unsigned char nak[] = { 0, 0, 0, 1, SSH_AGENT_FAILURE };
+    plug_receive(mock_sock.plug, 0, (const char *)nak, sizeof(nak));
 
     assert(!msc->close_initiated);
     assert(msc->received->len == 0);
-    assert(g_mock_sock.written->len == bind_len + sizeof(req));
+    assert(mock_sock.written->len == bind_len + sizeof(req));
 
     mock_sc_free(msc);
 }
@@ -375,18 +389,20 @@ static void test_stream_bind_ext_failure(void)
     msc->chan = agentf_new_bound(
         &msc->sc, NULL, PTRLEN_LITERAL(TEST_HOSTKEY),
         PTRLEN_LITERAL(TEST_SESSID), PTRLEN_LITERAL(TEST_SIG));
-    size_t bind_len = g_mock_sock.written->len;
+    size_t bind_len = mock_sock.written->len;
 
     const unsigned char req[] = { 0, 0, 0, 1, SSH2_AGENTC_REQUEST_IDENTITIES };
     chan_send(msc->chan, false, req, sizeof(req));
 
     /* Agent rejects session-bind with SSH_AGENT_EXTENSION_FAILURE */
-    const char ext_fail[] = { 0, 0, 0, 1, SSH_AGENT_EXTENSION_FAILURE };
-    plug_receive(g_mock_sock.plug, 0, ext_fail, sizeof(ext_fail));
+    const unsigned char ext_fail[] = {
+        0, 0, 0, 1, SSH_AGENT_EXTENSION_FAILURE
+    };
+    plug_receive(mock_sock.plug, 0, (const char *)ext_fail, sizeof(ext_fail));
 
     assert(msc->close_initiated);
-    assert(g_mock_sock.closed);
-    assert(g_mock_sock.written->len == bind_len);
+    assert(mock_sock.closed);
+    assert(mock_sock.written->len == bind_len);
     assert(msc->received->len == 0);
 
     mock_sc_free(msc);
@@ -404,21 +420,22 @@ static void test_stream_bind_edge_cases(void)
     const unsigned char req[] = { 0, 0, 0, 1, SSH2_AGENTC_REQUEST_IDENTITIES };
     chan_send(msc->chan, false, req, sizeof(req));
     chan_send_eof(msc->chan);
-    assert(!g_mock_sock.eof_written);
+    assert(!mock_sock.eof_written);
 
-    const char combined[] = {
+    const unsigned char combined[] = {
         0, 0, 0, 1, SSH_AGENT_SUCCESS,
         0, 0, 0, 5, SSH2_AGENT_IDENTITIES_ANSWER, 0, 0, 0, 0
     };
     /* Feed first 4 bytes one by one */
     for (int i = 0; i < 4; i++) {
-        plug_receive(g_mock_sock.plug, 0, &combined[i], 1);
-        assert(!g_mock_sock.eof_written);
+        plug_receive(mock_sock.plug, 0, (const char *)&combined[i], 1);
+        assert(!mock_sock.eof_written);
     }
     /* Feed the ACK byte + coalesced next response */
-    plug_receive(g_mock_sock.plug, 0, &combined[4], sizeof(combined) - 4);
+    plug_receive(mock_sock.plug, 0,
+                 (const char *)&combined[4], sizeof(combined) - 4);
     assert(!msc->close_initiated);
-    assert(g_mock_sock.eof_written);
+    assert(mock_sock.eof_written);
     assert(msc->received->len == sizeof(combined) - 5);
     assert(memcmp(msc->received->u, combined + 5, sizeof(combined) - 5) == 0);
     mock_sc_free(msc);
@@ -429,10 +446,10 @@ static void test_stream_bind_edge_cases(void)
     msc->chan = agentf_new_bound(
         &msc->sc, NULL, PTRLEN_LITERAL(TEST_HOSTKEY),
         PTRLEN_LITERAL(TEST_SESSID), PTRLEN_LITERAL(TEST_SIG));
-    const char zero_len[] = { 0, 0, 0, 0 };
-    plug_receive(g_mock_sock.plug, 0, zero_len, sizeof(zero_len));
+    const unsigned char zero_len[] = { 0, 0, 0, 0 };
+    plug_receive(mock_sock.plug, 0, (const char *)zero_len, sizeof(zero_len));
     assert(msc->close_initiated);
-    assert(g_mock_sock.closed);
+    assert(mock_sock.closed);
     mock_sc_free(msc);
 
     /* 3. Overlong frame length -> fail closed */
@@ -441,22 +458,38 @@ static void test_stream_bind_edge_cases(void)
     msc->chan = agentf_new_bound(
         &msc->sc, NULL, PTRLEN_LITERAL(TEST_HOSTKEY),
         PTRLEN_LITERAL(TEST_SESSID), PTRLEN_LITERAL(TEST_SIG));
-    char huge_len[4];
+    unsigned char huge_len[4];
     PUT_32BIT_MSB_FIRST(huge_len, AGENT_MAX_MSGLEN);
-    plug_receive(g_mock_sock.plug, 0, huge_len, sizeof(huge_len));
+    plug_receive(mock_sock.plug, 0, (const char *)huge_len, sizeof(huge_len));
     assert(msc->close_initiated);
-    assert(g_mock_sock.closed);
+    assert(mock_sock.closed);
     mock_sc_free(msc);
 
-    /* 4. Socket closes while bind reply is pending -> fail closed */
+    /* 4. Oversized chunk with invalid frame length -> fail closed before body copy */
     mock_sock_reset(NULL);
     msc = mock_sc_new(true);
     msc->chan = agentf_new_bound(
         &msc->sc, NULL, PTRLEN_LITERAL(TEST_HOSTKEY),
         PTRLEN_LITERAL(TEST_SESSID), PTRLEN_LITERAL(TEST_SIG));
-    plug_closing_normal(g_mock_sock.plug);
+    unsigned char bad_chunk[16];
+    memset(bad_chunk, 0, sizeof(bad_chunk));
+    PUT_32BIT_MSB_FIRST(bad_chunk, AGENT_MAX_MSGLEN);
+    bad_chunk[4] = SSH_AGENT_SUCCESS;
+    plug_receive(mock_sock.plug, 0,
+                 (const char *)bad_chunk, sizeof(bad_chunk));
     assert(msc->close_initiated);
-    assert(g_mock_sock.closed);
+    assert(mock_sock.closed);
+    mock_sc_free(msc);
+
+    /* 5. Socket closes while bind reply is pending -> fail closed */
+    mock_sock_reset(NULL);
+    msc = mock_sc_new(true);
+    msc->chan = agentf_new_bound(
+        &msc->sc, NULL, PTRLEN_LITERAL(TEST_HOSTKEY),
+        PTRLEN_LITERAL(TEST_SESSID), PTRLEN_LITERAL(TEST_SIG));
+    plug_closing_normal(mock_sock.plug);
+    assert(msc->close_initiated);
+    assert(mock_sock.closed);
     mock_sc_free(msc);
 }
 
@@ -465,8 +498,8 @@ static void test_fallback_query_mode(void)
     /* 1. Fallback succeeds: lazy bind before remote request */
     mock_sock_reset("no named pipe");
     mock_queries_reset();
-    g_mock_queries.reply_codes[0] = SSH_AGENT_SUCCESS;
-    g_mock_queries.reply_codes[1] = SSH2_AGENT_IDENTITIES_ANSWER;
+    mock_queries.reply_codes[0] = SSH_AGENT_SUCCESS;
+    mock_queries.reply_codes[1] = SSH2_AGENT_IDENTITIES_ANSWER;
 
     MockSshChannel *msc = mock_sc_new(true);
     ptrlen hk = PTRLEN_LITERAL(TEST_HOSTKEY);
@@ -474,18 +507,18 @@ static void test_fallback_query_mode(void)
     ptrlen sig = PTRLEN_LITERAL(TEST_SIG);
 
     msc->chan = agentf_new_bound(&msc->sc, NULL, hk, sid, sig);
-    assert(g_mock_sock.closed);
-    assert(g_mock_queries.nqueries == 0);
+    assert(mock_sock.closed);
+    assert(mock_queries.nqueries == 0);
     assert(!msc->close_initiated);
 
     const unsigned char req[] = { 0, 0, 0, 1, SSH2_AGENTC_REQUEST_IDENTITIES };
     chan_send(msc->chan, false, req, sizeof(req));
     assert(!msc->close_initiated);
-    assert(g_mock_queries.nqueries == 2);
+    assert(mock_queries.nqueries == 2);
     assert_is_session_bind_frame(
-        ptrlen_from_strbuf(g_mock_queries.queries[0]), hk, sid, sig, true);
-    assert(g_mock_queries.queries[1]->len == sizeof(req));
-    assert(memcmp(g_mock_queries.queries[1]->u, req, sizeof(req)) == 0);
+        ptrlen_from_strbuf(mock_queries.queries[0]), hk, sid, sig, true);
+    assert(mock_queries.queries[1]->len == sizeof(req));
+    assert(memcmp(mock_queries.queries[1]->u, req, sizeof(req)) == 0);
     assert(msc->received->len == 5);
     assert(msc->received->u[4] == SSH2_AGENT_IDENTITIES_ANSWER);
     mock_sc_free(msc);
@@ -493,14 +526,45 @@ static void test_fallback_query_mode(void)
     /* 2. Fallback rejected synchronously -> fail closed without UAF */
     mock_sock_reset("no named pipe");
     mock_queries_reset();
-    g_mock_queries.reply_codes[0] = SSH_AGENT_EXTENSION_FAILURE;
+    mock_queries.reply_codes[0] = SSH_AGENT_EXTENSION_FAILURE;
 
     msc = mock_sc_new(true);
     msc->chan = agentf_new_bound(&msc->sc, NULL, hk, sid, sig);
     size_t bp = chan_send(msc->chan, false, req, sizeof(req));
     assert(bp == 0);
     assert(msc->close_initiated);
-    assert(g_mock_queries.nqueries == 1);
+    assert(mock_queries.nqueries == 1);
+    assert(msc->received->len == 0);
+    mock_sc_free(msc);
+
+    /* 3. Fallback returns truncated frame (declared msglen=100, replylen=5) -> fail closed */
+    mock_sock_reset("no named pipe");
+    mock_queries_reset();
+    mock_queries.reply_msglen[0] = 100;
+    mock_queries.reply_codes[0] = SSH_AGENT_SUCCESS;
+
+    msc = mock_sc_new(true);
+    msc->chan = agentf_new_bound(&msc->sc, NULL, hk, sid, sig);
+    bp = chan_send(msc->chan, false, req, sizeof(req));
+    assert(bp == 0);
+    assert(msc->close_initiated);
+    assert(mock_queries.nqueries == 1);
+    assert(msc->received->len == 0);
+    mock_sc_free(msc);
+
+    /* 4. Fallback returns trailing bytes (declared msglen=1, replylen=6) -> fail closed */
+    mock_sock_reset("no named pipe");
+    mock_queries_reset();
+    mock_queries.reply_msglen[0] = 1;
+    mock_queries.reply_codes[0] = SSH_AGENT_SUCCESS;
+    mock_queries.reply_trailing[0] = true;
+
+    msc = mock_sc_new(true);
+    msc->chan = agentf_new_bound(&msc->sc, NULL, hk, sid, sig);
+    bp = chan_send(msc->chan, false, req, sizeof(req));
+    assert(bp == 0);
+    assert(msc->close_initiated);
+    assert(mock_queries.nqueries == 1);
     assert(msc->received->len == 0);
     mock_sc_free(msc);
 
@@ -518,8 +582,8 @@ int main(void)
     test_stream_bind_edge_cases();
     test_fallback_query_mode();
 
-    if (g_mock_sock.written)
-        strbuf_free(g_mock_sock.written);
+    if (mock_sock.written)
+        strbuf_free(mock_sock.written);
 
     printf("All session-bind tests passed\n");
     return 0;
