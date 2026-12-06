@@ -90,7 +90,7 @@
 - **バージョン更新 (`0.85.3+rv20260820.d2ddw20261121.p2`)**:
   - `code/version.h`: `RELEASE` / `TEXTVER` を `0.85.3+rv20260820.d2ddw20261121.p2`、`BINARY_VERSION` を `0,85,3,3` に更新（`SSHVER` は `-Release-0.85-3` を維持）。
 
-## `0.85.3+rv20260820.d2ddw20261205.p1` (2026-12-05)
+## `0.85.3+rv20260820.d2ddw20261206.p3` (2026-12-06)
 - **OpenSSH `session-bind@openssh.com` クライアント対応およびエージェント接続の永続化**:
   - **鍵交換層〜認証層・接続層への配管**:
     - `code/ssh/transport2.h`, `code/ssh/kex2-client.c`, `code/ssh/transport2.c`, `code/ssh/ppl.h`: 非 GSSAPI の初回鍵交換における `ssh_key_verify()` 成功直後に `initial_hostkey_blob`（`ssh_key_public_blob(s->hkey, ...)`）と `initial_kex_sig`（`strbuf_dup(s->sigdata)`）を不変フィールドとして保存し、`ssh2_transport_free()` での解放と `ssh2_transport_get_session_bind_info()` を実装。
@@ -107,5 +107,5 @@
   - `code/cert/cert_fido.c`: `cert_fido_sign()` と `fido_delete_key()` で `RpIds` から実 RP ID を解決するよう修正、署名時の既定ユーザー検証ポリシーを `WEBAUTHN_USER_VERIFICATION_REQUIREMENT_PREFERRED` に調整、`fido_clear_keys()` に `FIDO_REG_RPIDS` の削除を追加。さらに `fido_import_openssh_key()` に `CredUIPromptForCredentialsW` によるパスフレーズ入力・リトライ処理を追加し、パスフレーズ保護された OpenSSH FIDO2 秘密鍵ファイルの取り込みに対応。
   - `code/windows/puttyimp.c`: `fido_cred_prot()`（`FIDO_CRED_PROT_UV_REQUIRED` / `FIDO_CRED_PROT_UV_OPTIONAL` / 既定）を `WEBAUTHN_USER_VERIFICATION_*` 定数へ変換してから `cert_fido_update_cache()` へ渡すよう修正。
   - `packager/build.ps1`: `$MasterTargets` と `$ExpectedExeNames` に `puttyimp` / `puttyimp.exe` を追加。
-- **バージョン更新 (`0.85.3+rv20260820.d2ddw20261205.p1`)**:
-  - `code/version.h`: `RELEASE` / `TEXTVER` を `0.85.3+rv20260820.d2ddw20261205.p1`、`BINARY_VERSION` を `0,85,3,4` に更新（`SSHVER` は `-Release-0.85-3` を維持）。
+- **バージョン更新 (`0.85.3+rv20260820.d2ddw20261206.p3`)**:
+  - `code/version.h`: `RELEASE` / `TEXTVER` を `0.85.3+rv20260820.d2ddw20261206.p3`、`BINARY_VERSION` を `0,85,3,4` に更新（`SSHVER` は `-Release-0.85-3` を維持）。

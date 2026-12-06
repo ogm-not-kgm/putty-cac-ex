@@ -75,7 +75,7 @@ Integrated `putty-d2ddw/patch/d2ddw.diff` (Direct2D / DirectWrite rendering and 
 - **Version update (`0.85.3+rv20260820.d2ddw20261121.p2`)**:
   - `code/version.h`: Updated `RELEASE` / `TEXTVER` to `0.85.3+rv20260820.d2ddw20261121.p2` and `BINARY_VERSION` to `0,85,3,3` (keeping `SSHVER` as `-Release-0.85-3`).
 
-## `0.85.3+rv20260820.d2ddw20261205.p1` (2026-12-05)
+## `0.85.3+rv20260820.d2ddw20261206.p3` (2026-12-06)
 - **OpenSSH `session-bind@openssh.com` client support & persistent agent connection**:
   - **KEX / transport / connection layer piping**:
     - `code/ssh/transport2.h`, `code/ssh/kex2-client.c`, `code/ssh/transport2.c`, `code/ssh/ppl.h`: Captured immutable `initial_hostkey_blob` (`ssh_key_public_blob(s->hkey, ...)`) and `initial_kex_sig` (`strbuf_dup(s->sigdata)`) immediately after `ssh_key_verify()` succeeds on the initial non-GSSAPI key exchange, freed them in `ssh2_transport_free()`, and exposed `ssh2_transport_get_session_bind_info()`.
@@ -92,5 +92,5 @@ Integrated `putty-d2ddw/patch/d2ddw.diff` (Direct2D / DirectWrite rendering and 
   - `code/cert/cert_fido.c`: Resolved real RP IDs from `RpIds` in `cert_fido_sign()` and `fido_delete_key()`, updated default assertion user verification to `WEBAUTHN_USER_VERIFICATION_REQUIREMENT_PREFERRED`, cleared `FIDO_REG_RPIDS` in `fido_clear_keys()`, and added passphrase prompting (`CredUIPromptForCredentialsW`) with retry handling in `fido_import_openssh_key()` for encrypted OpenSSH FIDO2 key files.
   - `code/windows/puttyimp.c`: Mapped `fido_cred_prot()` (`FIDO_CRED_PROT_UV_REQUIRED` / `FIDO_CRED_PROT_UV_OPTIONAL` / default) to `WEBAUTHN_USER_VERIFICATION_*` constants before calling `cert_fido_update_cache()`.
   - `packager/build.ps1`: Added `puttyimp` / `puttyimp.exe` to `$MasterTargets` and `$ExpectedExeNames`.
-- **Version update (`0.85.3+rv20260820.d2ddw20261205.p1`)**:
-  - `code/version.h`: Updated `RELEASE` / `TEXTVER` to `0.85.3+rv20260820.d2ddw20261205.p1` and `BINARY_VERSION` to `0,85,3,4` (keeping `SSHVER` as `-Release-0.85-3`).
+- **Version update (`0.85.3+rv20260820.d2ddw20261206.p3`)**:
+  - `code/version.h`: Updated `RELEASE` / `TEXTVER` to `0.85.3+rv20260820.d2ddw20261206.p3` and `BINARY_VERSION` to `0,85,3,4` (keeping `SSHVER` as `-Release-0.85-3`).
