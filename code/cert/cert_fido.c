@@ -476,9 +476,10 @@ BYTE* cert_fido_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 	if (!LoadDelayLoadedLibaries()) return NULL;
 
 	//  convert to unicode 
-	LPSTR szAppId = &userkey->comment[IDEN_FIDO_SIZE];
-	WCHAR szAppIdUnicode[FIDO_MAX_APPID_LEN] = L"";
-	if (MultiByteToWideChar(CP_UTF8, 0, szAppId, -1, szAppIdUnicode, _countof(szAppIdUnicode)) == 0) return NULL;
+	LPSTR szKeyId = &userkey->comment[IDEN_FIDO_SIZE];
+	WCHAR szKeyIdUnicode[FIDO_MAX_APPID_LEN] = L"";
+	WCHAR szRpIdUnicode[FIDO_MAX_APPID_LEN] = L"";
+	if (MultiByteToWideChar(CP_UTF8, 0, szKeyId, -1, szKeyIdUnicode, _countof(szKeyIdUnicode)) == 0) return NULL;
 
 	//  determine with algorithm to sign with 
 	const fido_algorithm_details_t* pAlgorithm = cert_fido_lookup_algorithm(sHashAlgName);
@@ -489,19 +490,28 @@ BYTE* cert_fido_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 	if (!mutex) return NULL;
 	BYTE credentialId[FIDO_MAX_CREDID_LEN];
 	DWORD iCredentialIdLen = sizeof(credentialId);
-	LSTATUS idStatus = RegGetValueW(HKEY_CURRENT_USER, FIDO_REG_CREDIDS, szAppIdUnicode,
+	LSTATUS idStatus = RegGetValueW(HKEY_CURRENT_USER, FIDO_REG_CREDIDS, szKeyIdUnicode,
 		RRF_RT_REG_BINARY, NULL, credentialId, &iCredentialIdLen);
 	DWORD policy = 0, policySize = sizeof(policy);
-	LSTATUS policyStatus = RegGetValueW(HKEY_CURRENT_USER, FIDO_REG_USERVER, szAppIdUnicode,
+	LSTATUS policyStatus = RegGetValueW(HKEY_CURRENT_USER, FIDO_REG_USERVER, szKeyIdUnicode,
 		RRF_RT_REG_DWORD, NULL, &policy, &policySize);
+	DWORD rpIdBytes = sizeof(szRpIdUnicode);
+	if (RegGetValueW(HKEY_CURRENT_USER, FIDO_REG_RPIDS, szKeyIdUnicode,
+		RRF_RT_REG_SZ, NULL, szRpIdUnicode, &rpIdBytes) != ERROR_SUCCESS || szRpIdUnicode[0] == L'\0') {
+		wcscpy_s(szRpIdUnicode, _countof(szRpIdUnicode), szKeyIdUnicode);
+	}
 	cert_fido_cache_unlock(mutex);
 
 	if (idStatus == ERROR_FILE_NOT_FOUND || idStatus == ERROR_PATH_NOT_FOUND) iCredentialIdLen = 0;
 	else if (idStatus != ERROR_SUCCESS || !iCredentialIdLen) return NULL;
-	DWORD iUserVerification = WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED;
-	if (policyStatus == ERROR_SUCCESS && (policy == WEBAUTHN_USER_VERIFICATION_OPTIONAL ||
-		policy == WEBAUTHN_USER_VERIFICATION_OPTIONAL_WITH_CREDENTIAL_ID_LIST))
-		iUserVerification = WEBAUTHN_USER_VERIFICATION_REQUIREMENT_DISCOURAGED;
+	DWORD iUserVerification = WEBAUTHN_USER_VERIFICATION_REQUIREMENT_PREFERRED;
+	if (policyStatus == ERROR_SUCCESS) {
+		if (policy == WEBAUTHN_USER_VERIFICATION_REQUIRED)
+			iUserVerification = WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED;
+		else if (policy == WEBAUTHN_USER_VERIFICATION_OPTIONAL ||
+			policy == WEBAUTHN_USER_VERIFICATION_OPTIONAL_WITH_CREDENTIAL_ID_LIST)
+			iUserVerification = WEBAUTHN_USER_VERIFICATION_REQUIREMENT_DISCOURAGED;
+	}
 
 	//  setup data to sign 
 	WEBAUTHN_CLIENT_DATA tClientData = { WEBAUTHN_CLIENT_DATA_CURRENT_VERSION };
@@ -529,7 +539,7 @@ BYTE* cert_fido_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 	pParams.hWnd = cert_fido_get_assertion_hwnd();
 	pParams.pWebAuthNClientData = &tClientData;
 	pParams.pWebAuthNGetAssertionOptions = &tAssertionOptions;
-	pParams.pwszRpId = szAppIdUnicode;
+	pParams.pwszRpId = szRpIdUnicode;
 	HANDLE hThread = CreateThread(NULL, 0, WebAuthNAuthenticatorGetAssertionThread, &pParams, 0, NULL);
 	if (hThread == NULL) return NULL;
 
@@ -907,14 +917,16 @@ BOOL fido_delete_key(void)
 	PCCERT_CONTEXT cert = cert_select_certificate(IDEN_FIDO, FALSE,
 		L"Select a saved FIDO key to remove.");
 	if (!cert) return FALSE;
-	WCHAR app[FIDO_MAX_APPID_LEN], appHex[sizeof(app) * 2 + 1], idHex[FIDO_MAX_CREDID_LEN * 2 + 1];
+	WCHAR keyId[FIDO_MAX_APPID_LEN], rpId[FIDO_MAX_APPID_LEN];
+	WCHAR rpHex[sizeof(rpId) * 2 + 1], idHex[FIDO_MAX_CREDID_LEN * 2 + 1];
 	BYTE id[FIDO_MAX_CREDID_LEN];
-	DWORD appSize = sizeof(app), idSize = sizeof(id);
-	DWORD appChars = _countof(appHex), idChars = _countof(idHex);
+	DWORD keyIdSize = sizeof(keyId), idSize = sizeof(id);
+	DWORD rpChars = _countof(rpHex), idChars = _countof(idHex);
 	DWORD format = CRYPT_STRING_HEXRAW | CRYPT_STRING_NOCRLF;
-	BOOL valid = CertGetCertificateContextProperty(cert, CERT_FRIENDLY_NAME_PROP_ID, app, &appSize) &&
+	BOOL valid = CertGetCertificateContextProperty(cert, CERT_FRIENDLY_NAME_PROP_ID, keyId, &keyIdSize) &&
 		CertGetCertificateContextProperty(cert, FIDO_CREDENTIAL_ID_PROP, id, &idSize) && idSize &&
-		CryptBinaryToStringW((BYTE *)app, appSize, format, appHex, &appChars) &&
+		cert_fido_resolve_rpid(NULL, keyId, rpId, _countof(rpId)) &&
+		CryptBinaryToStringW((BYTE *)rpId, (DWORD)((wcslen(rpId) + 1) * sizeof(WCHAR)), format, rpHex, &rpChars) &&
 		CryptBinaryToStringW(id, idSize, format, idHex, &idChars);
 	CertFreeCertificateContext(cert);
 	if (!valid) {
@@ -928,7 +940,7 @@ BOOL fido_delete_key(void)
 		L"Choose No to remove only the saved key from this computer.",
 		L"FIDO Key Delete", MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2);
 	if (choice == IDNO) {
-		BOOL removed = cert_fido_update_cache(NULL, app, NULL, 0, id, idSize, 0, NULL);
+		BOOL removed = cert_fido_update_cache(NULL, keyId, NULL, 0, id, idSize, 0, NULL);
 		MessageBoxW(GetForegroundWindow(), removed ? L"The selected credential was removed from the local cache only." :
 			L"The selected credential could not be removed from the cache.", L"FIDO Key Delete",
 			MB_OK | (removed ? MB_ICONINFORMATION : MB_ICONERROR));
@@ -940,9 +952,9 @@ BOOL fido_delete_key(void)
 	if (!fido_get_importer_path(szProgPath)) return FALSE;
 	LPWSTR sSidString = fido_get_user_id();
 	if (!sSidString) return FALSE;
-	size_t iParamsLen = wcslen(appHex) + wcslen(idHex) + wcslen(sSidString) + _countof(L"--delete-fido   ");
+	size_t iParamsLen = wcslen(rpHex) + wcslen(idHex) + wcslen(sSidString) + _countof(L"--delete-fido   ");
 	WCHAR *szParams = snewn(iParamsLen, WCHAR);
-	swprintf_s(szParams, iParamsLen, L"--delete-fido %s %s %s", appHex, idHex, sSidString);
+	swprintf_s(szParams, iParamsLen, L"--delete-fido %s %s %s", rpHex, idHex, sSidString);
 	LocalFree(sSidString);
 
 	// launch importer
@@ -997,6 +1009,43 @@ VOID fido_import_keys()
 	}
 }
 
+static LPSTR fido_prompt_passphrase(LPCSTR keyComment, BOOL retry)
+{
+	CREDUI_INFOW info = { .cbSize = sizeof(info) };
+	info.pszCaptionText = L"PuTTY FIDO OpenSSH Key Import";
+	WCHAR msg[256];
+	if (keyComment && keyComment[0]) {
+		WCHAR wideComment[128] = L"";
+		MultiByteToWideChar(CP_UTF8, 0, keyComment, -1, wideComment, _countof(wideComment));
+		swprintf_s(msg, _countof(msg), L"%sEnter passphrase for key \"%s\":",
+			retry ? L"Wrong passphrase. " : L"", wideComment);
+	} else {
+		swprintf_s(msg, _countof(msg), L"%sEnter passphrase for the OpenSSH security key:",
+			retry ? L"Wrong passphrase. " : L"");
+	}
+	info.pszMessageText = msg;
+	info.hwndParent = cert_fido_get_assertion_hwnd();
+
+	WCHAR user[CREDUI_MAX_USERNAME_LENGTH + 1] = L"<OpenSSH Key>";
+	WCHAR pass[CREDUI_MAX_PASSWORD_LENGTH + 1] = L"";
+	DWORD flags = CREDUI_FLAGS_GENERIC_CREDENTIALS | CREDUI_FLAGS_KEEP_USERNAME | CREDUI_FLAGS_DO_NOT_PERSIST;
+	if (CredUIPromptForCredentialsW(&info, L"PuTTY FIDO Key", NULL, 0,
+		user, _countof(user), pass, _countof(pass), NULL, flags) != ERROR_SUCCESS) {
+		SecureZeroMemory(pass, sizeof(pass));
+		return NULL;
+	}
+
+	int utf8Len = WideCharToMultiByte(CP_UTF8, 0, pass, -1, NULL, 0, NULL, NULL);
+	LPSTR utf8Pass = utf8Len > 0 ? snewn(utf8Len, char) : NULL;
+	if (utf8Pass && WideCharToMultiByte(CP_UTF8, 0, pass, -1, utf8Pass, utf8Len, NULL, NULL) == 0) {
+		SecureZeroMemory(utf8Pass, utf8Len);
+		sfree(utf8Pass);
+		utf8Pass = NULL;
+	}
+	SecureZeroMemory(pass, sizeof(pass));
+	return utf8Pass;
+}
+
 LPSTR fido_import_openssh_key()
 {
 	// get the default directory for the file browser
@@ -1026,12 +1075,27 @@ LPSTR fido_import_openssh_key()
 		return NULL;
 	}
 
-	// attempt to get the key
+	// attempt to get the key (prompting for passphrase if encrypted)
 	Filename* oFile = filename_from_str(szFile);
-	ssh2_userkey* pKey = import_ssh2(oFile, SSH_KEYTYPE_OPENSSH_NEW, "", NULL);
+	char *keyComment = NULL;
+	bool encrypted = import_encrypted(oFile, SSH_KEYTYPE_OPENSSH_NEW, &keyComment);
+	ssh2_userkey* pKey = NULL;
+	BOOL retry = FALSE;
+	for (;;) {
+		char *passphrase = encrypted ? fido_prompt_passphrase(keyComment, retry) : dupstr("");
+		if (!passphrase) break;
+		pKey = import_ssh2(oFile, SSH_KEYTYPE_OPENSSH_NEW, passphrase, NULL);
+		SecureZeroMemory(passphrase, strlen(passphrase));
+		sfree(passphrase);
+		if (pKey != SSH2_WRONG_PASSPHRASE) break;
+		pKey = NULL;
+		encrypted = true;
+		retry = TRUE;
+	}
+	sfree(keyComment);
 	filename_free(oFile);
 
-	if (!pKey || pKey == SSH2_WRONG_PASSPHRASE) return NULL;
+	if (!pKey) return NULL;
 
 	char *result = NULL;
 	const fido_algorithm_details_t *algorithm = cert_fido_lookup_algorithm(ssh_key_ssh_id(pKey->key));
@@ -1053,6 +1117,7 @@ LPSTR fido_import_openssh_key()
 		}
 
 		WCHAR wideApp[FIDO_MAX_APPID_LEN];
+		WCHAR assignedKeyId[FIDO_MAX_APPID_LEN];
 		DWORD coordinate = algorithm->iSignaturePartSize;
 		if (raw.len == coordinate * (algorithm->bEd25519 ? 1 : 2) && id.len && id.len <= FIDO_MAX_CREDID_LEN &&
 			cert_fido_public_key_valid(algorithm, raw.ptr, algorithm->bEd25519 ? NULL : (LPCBYTE)raw.ptr + coordinate) &&
@@ -1062,8 +1127,17 @@ LPSTR fido_import_openssh_key()
 			memcpy(key.pCoordinates, raw.ptr, raw.len);
 			DWORD verification = flags & SSH_SK_USER_VERIFICATION_REQD ? WEBAUTHN_USER_VERIFICATION_REQUIRED :
 				WEBAUTHN_USER_VERIFICATION_OPTIONAL_WITH_CREDENTIAL_ID_LIST;
-			if (cert_fido_update_cache(NULL, wideApp, &key, (DWORD)(sizeof(key.tHeader) + raw.len),
-				id.ptr, (DWORD)id.len, verification, NULL)) result = dupstr(app);
+			if (cert_fido_update_cache_ex(NULL, wideApp, &key, (DWORD)(sizeof(key.tHeader) + raw.len),
+				id.ptr, (DWORD)id.len, verification, NULL, assignedKeyId, _countof(assignedKeyId))) {
+				int utf8Len = WideCharToMultiByte(CP_UTF8, 0, assignedKeyId, -1, NULL, 0, NULL, NULL);
+				if (utf8Len > 0) {
+					result = snewn(utf8Len, char);
+					if (WideCharToMultiByte(CP_UTF8, 0, assignedKeyId, -1, result, utf8Len, NULL, NULL) == 0) {
+						sfree(result);
+						result = NULL;
+					}
+				}
+			}
 		}
 	}
 
@@ -1085,6 +1159,7 @@ VOID fido_clear_keys()
 		RegDeleteTreeW(HKEY_CURRENT_USER, FIDO_REG_PUBKEYS);
 		RegDeleteTreeW(HKEY_CURRENT_USER, FIDO_REG_USERVER);
 		RegDeleteTreeW(HKEY_CURRENT_USER, FIDO_REG_CREDIDS);
+		RegDeleteTreeW(HKEY_CURRENT_USER, FIDO_REG_RPIDS);
 		cert_fido_cache_unlock(mutex);
 	}
 }

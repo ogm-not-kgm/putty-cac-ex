@@ -10,6 +10,7 @@
 #define FIDO_REG_PUBKEYS FIDO_REG_ROOT L"\\PubKeyBlobs"
 #define FIDO_REG_CREDIDS FIDO_REG_ROOT L"\\CredIdBlobs"
 #define FIDO_REG_USERVER FIDO_REG_ROOT L"\\UserVerification"
+#define FIDO_REG_RPIDS FIDO_REG_ROOT L"\\RpIds"
 #define FIDO_MAX_APPID_LEN 256
 #define FIDO_MAX_CREDID_LEN 1023
 #define FIDO_MAX_COORDINATE_LEN 66
@@ -45,5 +46,9 @@ HANDLE cert_fido_cache_lock(LPCWSTR sid);
 void cert_fido_cache_unlock(HANDLE mutex);
 BOOL cert_fido_update_cache(LPCWSTR sid, LPCWSTR app, const fido_public_key_buffer_t *key, DWORD key_len,
 	const BYTE *id, DWORD id_len, DWORD verification, const CRYPT_DATA_BLOB *expected);
+BOOL cert_fido_update_cache_ex(LPCWSTR sid, LPCWSTR app, const fido_public_key_buffer_t *key, DWORD key_len,
+	const BYTE *id, DWORD id_len, DWORD verification, const CRYPT_DATA_BLOB *expected,
+	LPWSTR out_key_id, size_t out_key_id_len);
+BOOL cert_fido_resolve_rpid(LPCWSTR sid, LPCWSTR key_id, LPWSTR rp_id, size_t rp_id_len);
 
 #endif // PUTTY_CAC

@@ -2,4 +2,4 @@
 #define RELEASE 0.85.3+rv20260820.p3
 #define TEXTVER "Release 0.85.3+rv20260820.p3"
 #define SSHVER "-Release-0.85-3"
-#define BINARY_VERSION 0,85,3,3
+#define BINARY_VERSION 0,85,3,4
