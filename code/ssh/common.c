@@ -1298,6 +1298,7 @@ void ssh_spr_close(Ssh *ssh, SeatPromptResult spr, const char *context)
     }
 }
 
+#ifdef PUTTY_CAC
 strbuf *ssh2_agent_build_session_bind(
     ptrlen hostkey, ptrlen session_id, ptrlen sig, bool is_forwarding)
 {
@@ -1311,3 +1312,4 @@ strbuf *ssh2_agent_build_session_bind(
     strbuf_finalise_agent_query(req);
     return req;
 }
+#endif

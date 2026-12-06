@@ -100,6 +100,7 @@ add_executable(test_bpp
 target_link_libraries(test_bpp
   sshclient crypto network utils ${platform_libraries})
 
+if(PUTTY_CAC)
 add_executable(test_session_bind
   test/test_session_bind.c
   test/test_random.c
@@ -114,6 +115,7 @@ add_executable(test_session_bind
   proxy/noproxy.c)
 target_link_libraries(test_session_bind
   sshclient crypto network utils ${platform_libraries})
+endif()
 
 add_executable(test_host_strfoo
   utils/host_strchr_internal.c)

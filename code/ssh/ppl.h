@@ -132,8 +132,10 @@ PacketProtocolLayer *ssh2_connection_new(
  * be constructed second and given a pointer to the other). */
 void ssh2_userauth_set_transport_layer(PacketProtocolLayer *userauth,
                                        PacketProtocolLayer *transport);
+#ifdef PUTTY_CAC
 void ssh2_connection_set_transport_layer(PacketProtocolLayer *conn,
                                          PacketProtocolLayer *transport);
+#endif
 
 /* Convenience macro for protocol layers to send formatted strings to
  * the Event Log. Assumes a function parameter called 'ppl' is in
@@ -149,9 +151,11 @@ void ssh_ppl_user_output_string_and_free(PacketProtocolLayer *ppl, char *text);
 
 /* Methods for userauth/connection to communicate back to the transport layer */
 ptrlen ssh2_transport_get_session_id(PacketProtocolLayer *ssh2_transport_ptr);
+#ifdef PUTTY_CAC
 bool ssh2_transport_get_session_bind_info(
     PacketProtocolLayer *ssh2_transport_ptr,
     ptrlen *hostkey, ptrlen *session_id, ptrlen *sig);
+#endif
 void ssh2_transport_notify_auth_done(PacketProtocolLayer *ssh2_transport_ptr);
 
 /* Shared method between ssh2 layers (defined in transport2.c) to

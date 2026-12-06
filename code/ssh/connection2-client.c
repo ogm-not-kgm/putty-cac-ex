@@ -95,6 +95,7 @@ static ChanopenResult chan_open_auth_agent(
             ("Agent forwarding is not enabled"));
     }
 
+#ifdef PUTTY_CAC
     ptrlen hostkey, session_id, sig;
     if (ssh2_transport_get_session_bind_info(
             s->transport_layer, &hostkey, &session_id, &sig)) {
@@ -104,6 +105,7 @@ static ChanopenResult chan_open_auth_agent(
 
     logevent(s->ppl.logctx,
              "Agent forwarding without session-bind (no hostkey signature)");
+#endif
 
     /*
      * If possible, make a stream-oriented connection to the agent and
