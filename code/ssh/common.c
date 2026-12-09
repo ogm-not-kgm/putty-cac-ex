@@ -13,6 +13,9 @@
 #include "bpp.h"
 #include "ppl.h"
 #include "channel.h"
+#ifdef PUTTY_CAC
+#include "pageant.h"
+#endif
 
 /* ----------------------------------------------------------------------
  * Implementation of PacketQueue.
@@ -1309,6 +1312,10 @@ strbuf *ssh2_agent_build_session_bind(
     put_stringpl(req, session_id);
     put_stringpl(req, sig);
     put_bool(req, is_forwarding);
+    if (req->len > AGENT_MAX_MSGLEN) {
+        strbuf_free(req);
+        return NULL;
+    }
     strbuf_finalise_agent_query(req);
     return req;
 }

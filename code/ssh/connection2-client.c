@@ -99,8 +99,26 @@ static ChanopenResult chan_open_auth_agent(
     ptrlen hostkey, session_id, sig;
     if (ssh2_transport_get_session_bind_info(
             s->transport_layer, &hostkey, &session_id, &sig)) {
-        CHANOPEN_RETURN_SUCCESS(
-            agentf_new_bound(sc, s->ppl.logctx, hostkey, session_id, sig));
+        strbuf *bind_req = ssh2_agent_build_session_bind(
+            hostkey, session_id, sig, true);
+        if (!bind_req) {
+            logevent(s->ppl.logctx,
+                     "session-bind@openssh.com request exceeds "
+                     "AGENT_MAX_MSGLEN; refusing agent forwarding");
+            CHANOPEN_RETURN_FAILURE(
+                SSH2_OPEN_ADMINISTRATIVELY_PROHIBITED,
+                ("Agent session-bind request too large"));
+        }
+        Channel *ch = agentf_new_bound(
+            sc, s->ppl.logctx, ptrlen_from_strbuf(bind_req));
+        strbuf_free(bind_req);
+        if (ch)
+            CHANOPEN_RETURN_SUCCESS(ch);
+
+        logevent(s->ppl.logctx,
+                 "Agent does not support stream connections; "
+                 "agent forwarding without session-bind");
+        CHANOPEN_RETURN_SUCCESS(agentf_new(sc));
     }
 
     logevent(s->ppl.logctx,
