@@ -79,3 +79,12 @@
   - `code/test/test_session_bind.c`: プロトコル配列を `unsigned char` に統一、テスト用変数の `g_` 接頭辞を除去し、不正長チャンク・切り詰め応答・余剰バイト応答のテストケースを追加。
 - **バージョン更新 (`0.85.3+rv20260820.p4`)**:
   - `code/version.h`: `RELEASE` / `TEXTVER` を `0.85.3+rv20260820.p4`、`BINARY_VERSION` を `0,85,3,5` に更新（`SSHVER` は `-Release-0.85-3` を維持）。
+
+## `0.85.3+rv20260820.p5` (2026-12-09)
+- **上流レビュー指摘に基づく `session-bind@openssh.com` ストリーム限定・フェイルクローズ強化**:
+  - `code/ssh/common.c`: `ssh2_agent_build_session_bind()` に `AGENT_MAX_MSGLEN` 超過時 `NULL` 返却チェックを追加。
+  - `code/ssh/agentf.c`, `code/ssh/connection2-client.c`, `code/ssh.h`: ストリーム専用の `agentf_bound`（`agentf_new_bound(c, logctx, bind_req)`）を分離し、`agent_connect()` 失敗時は `NULL` を返却して `agent_query()` 経路への `session-bind@openssh.com` 送信フォールバックを撤去。過大リクエストは転送拒否し、ストリーム非対応エージェントではバインド無し `agentf_new(sc)` にフォールバック。
+  - `code/ssh/userauth2-client.c`: `UserauthAgentMode`（`AGENT_CONN_UNINIT`, `AGENT_CONN_STREAM`, `AGENT_CONN_STREAM_DEAD`, `AGENT_CONN_LEGACY_QUERY`）を導入し、`agent_query()` 経路での `session-bind` 送信・バインド済みログ出力を抑止。認証途中のストリーム切断・エラー時は未バインド `agent_query()` へフォールバックせず `AGENT_CONN_STREAM_DEAD` へ遷移してフェイルクローズするよう修正（`list-extended` / `REQUEST_IDENTITIES` 経路も `!s->done_agent` で保護）。
+  - `code/test/test_session_bind.c`, `code/CMakeLists.txt`: `stubs/null-seat.c` をリンクし、`UserauthHarness` を用いた非ストリーム時スキップ・ストリーム再利用・バインド前/認証途中切断時フェイルクローズ・転送フォールバックの単体テストを追加。
+- **バージョン更新 (`0.85.3+rv20260820.p5`)**:
+  - `code/version.h`: `RELEASE` / `TEXTVER` を `0.85.3+rv20260820.p5`、`BINARY_VERSION` を `0,85,3,6` に更新（`SSHVER` は `-Release-0.85-3` を維持）。

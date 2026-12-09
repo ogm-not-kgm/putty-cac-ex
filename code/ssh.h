@@ -1492,8 +1492,7 @@ bool x11_parse_ip(const char *addr_string, unsigned long *ip);
 Channel *agentf_new(SshChannel *c);
 #ifdef PUTTY_CAC
 Channel *agentf_new_bound(
-    SshChannel *c, LogContext *logctx,
-    ptrlen hostkey, ptrlen session_id, ptrlen sig);
+    SshChannel *c, LogContext *logctx, ptrlen bind_req);
 strbuf *ssh2_agent_build_session_bind(
     ptrlen hostkey, ptrlen session_id, ptrlen sig, bool is_forwarding);
 #endif

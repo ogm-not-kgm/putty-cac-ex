@@ -79,3 +79,12 @@ Integrated the `ranvis-puty` (`ranvis2` branch, `a3cce3a4..17868b58`) extension 
   - `code/test/test_session_bind.c`: Normalized byte arrays to `unsigned char`, removed `g_` prefixes, and added tests for malformed oversized stream chunks and truncated/trailing fallback replies.
 - **Version update (`0.85.3+rv20260820.p4`)**:
   - `code/version.h`: Updated `RELEASE` / `TEXTVER` to `0.85.3+rv20260820.p4` and `BINARY_VERSION` to `0,85,3,5` (keeping `SSHVER` as `-Release-0.85-3`).
+
+## `0.85.3+rv20260820.p5` (2026-12-09)
+- **Stream-only `session-bind@openssh.com` hardening (upstream review follow-up)**:
+  - `code/ssh/common.c`: Added `AGENT_MAX_MSGLEN` overflow check in `ssh2_agent_build_session_bind()` returning `NULL`.
+  - `code/ssh/agentf.c`, `code/ssh/connection2-client.c`, `code/ssh.h`: Separated stream-only `agentf_bound` (`agentf_new_bound(c, logctx, bind_req)`) returning `NULL` if `agent_connect()` fails, removed `agent_query()` `session-bind@openssh.com` fallback, refused oversized bind requests, and fell back to unbound `agentf_new(sc)` when stream connections are unavailable.
+  - `code/ssh/userauth2-client.c`: Replaced boolean stream flag with explicit `UserauthAgentMode` (`AGENT_CONN_UNINIT`, `AGENT_CONN_STREAM`, `AGENT_CONN_STREAM_DEAD`, `AGENT_CONN_LEGACY_QUERY`) so `agent_query()` never sends `session-bind@openssh.com` or logs binding, and mid-authentication stream disconnect/error transitions to `AGENT_CONN_STREAM_DEAD` without falling back to unbound `agent_query()`. Guarded `list-extended` and `REQUEST_IDENTITIES` against dead streams.
+  - `code/test/test_session_bind.c`, `code/CMakeLists.txt`: Linked `stubs/null-seat.c`, added `UserauthHarness`, and expanded unit tests covering legacy non-stream skipping, stream bind reuse, pre-bind/mid-auth fail-closed behavior, and unavailable-stream forwarding fallback.
+- **Version update (`0.85.3+rv20260820.p5`)**:
+  - `code/version.h`: Updated `RELEASE` / `TEXTVER` to `0.85.3+rv20260820.p5` and `BINARY_VERSION` to `0,85,3,6` (keeping `SSHVER` as `-Release-0.85-3`).

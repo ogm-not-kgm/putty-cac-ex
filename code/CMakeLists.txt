@@ -112,6 +112,7 @@ add_executable(test_session_bind
   stubs/no-storage.c
   stubs/no-ca-config.c
   stubs/no-iso2022.c
+  stubs/null-seat.c
   proxy/noproxy.c)
 target_link_libraries(test_session_bind
   sshclient crypto network utils ${platform_libraries})
