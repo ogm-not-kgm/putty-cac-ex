@@ -114,3 +114,12 @@ Integrated `putty-d2ddw/patch/d2ddw.diff` (Direct2D / DirectWrite rendering and 
   - `code/test/test_session_bind.c`, `code/CMakeLists.txt`: Linked `stubs/null-seat.c`, added `UserauthHarness`, and expanded unit tests covering legacy non-stream skipping, stream bind reuse, pre-bind/mid-auth fail-closed behavior, and unavailable-stream forwarding fallback.
 - **Version update (`0.85.3+rv20260820.d2ddw20261209.p5`)**:
   - `code/version.h`: Updated `RELEASE` / `TEXTVER` to `0.85.3+rv20260820.d2ddw20261209.p5` and `BINARY_VERSION` to `0,85,3,6` (keeping `SSHVER` as `-Release-0.85-3`).
+
+## `0.85.3+rv20260820.d2ddw20261213.p6` (2026-12-13)
+- **Ported upstream `session-bind@openssh.com` security & memory-safety hardening**:
+  - `code/ssh/connection2-client.c`: When host key signature is available (`ssh2_transport_get_session_bind_info()`), fail closed with `SSH2_OPEN_CONNECT_FAILED` if `agentf_new_bound()` cannot open a stream connection instead of falling back to unbound `agentf_new()`.
+  - `code/ssh/agentf.c`: Deferred initial `bind_req` send and post-bind `inbuffer` / `eof` flushing via toplevel callbacks (`agentf_bound_send_bind_cb()`, `agentf_bound_flush_cb()`) to prevent synchronous reentrancy Use-After-Free across `sshfwd_initiate_close()`; capped `AFB_PENDING` `inbuffer` at `AGENT_MAX_MSGLEN`; required `msglen == 1` for `SSH_AGENT_SUCCESS`/`FAILURE`; unified `AFB_DONE` error closes on `agentf_bound_fail_close()`; logged `sk_socket_error()` diagnostics.
+  - `code/ssh/userauth2-client.c`, `code/ssh/kex2-client.c`: Preserved `AGENT_CONN_STREAM_DEAD` across `change_username` retry loops; closed zero-key agent streams early; required `msglen == 1` for `SSH_AGENT_SUCCESS`/`FAILURE`; failed closed on unsolicited or trailing bytes on the userauth agent stream; logged `sk_socket_error()` accurately on `agent_connect()` failure; guarded initial KEX signature capture with `s->sigdata.len > 0`.
+  - `code/CMakeLists.txt`, `code/test/test_session_bind.c`: Removed duplicate `stubs/null-seat.c` from `test_session_bind` (keeping `stubs/no-iso2022.c`) and expanded `test_session_bind` to 18 unit tests covering deferred send/flush reentrancy, buffer caps, malformed lengths, unsolicited/trailing receives, zero-key close, and `change_username` retries.
+- **Version update (`0.85.3+rv20260820.d2ddw20261213.p6`)**:
+  - `code/version.h`: Updated `RELEASE` / `TEXTVER` to `0.85.3+rv20260820.d2ddw20261213.p6` and `BINARY_VERSION` to `0,85,3,7` (keeping `SSHVER` as `-Release-0.85-3`).

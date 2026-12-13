@@ -751,51 +751,52 @@ static void ssh2_userauth_process_queue(PacketProtocolLayer *ppl)
 
 #ifdef PUTTY_CAC
         ssh2_userauth_agent_init(s);
-        if (s->agent_mode != AGENT_CONN_STREAM) {
-            ppl_logevent("Agent does not support stream connections; "
-                         "skipping session-bind@openssh.com");
-        } else if (ssh2_userauth_send_session_bind(s)) {
-            crWaitUntilV(!s->agent_query_pending);
+        if (s->agent_mode == AGENT_CONN_STREAM) {
+            if (ssh2_userauth_send_session_bind(s)) {
+                crWaitUntilV(!s->agent_query_pending);
 
-            if (!s->agent_response.ptr) {
-                ppl_logevent("Agent closed connection or did not respond "
-                             "to session-bind@openssh.com; "
-                             "disabling agent authentication");
-                s->done_agent = true;
-                ssh2_userauth_agent_close(s);
-                goto done_agent_query;
-            } else {
-                BinarySource bsrc[1];
-                BinarySource_BARE_INIT_PL(bsrc, s->agent_response);
-                uint32_t msglen = get_uint32(bsrc);
-                unsigned char reply_type = get_byte(bsrc);
-                if (get_err(bsrc) || msglen < 1 ||
-                    msglen > AGENT_MAX_MSGLEN - 4 ||
-                    s->agent_response.len != 4 + (size_t)msglen) {
-                    ppl_logevent("Agent returned malformed response to "
-                                 "session-bind@openssh.com; "
+                if (!s->agent_response.ptr) {
+                    ppl_logevent("Agent closed connection or did not respond "
+                                 "to session-bind@openssh.com; "
                                  "disabling agent authentication");
                     s->done_agent = true;
                     ssh2_userauth_agent_close(s);
                     goto done_agent_query;
-                } else if (reply_type == SSH_AGENT_SUCCESS) {
-                    ppl_logevent("Bound SSH agent session to host key");
-                } else if (reply_type == SSH_AGENT_FAILURE) {
-                    ppl_logevent("Agent does not support "
-                                 "session-bind@openssh.com; continuing");
                 } else {
-                    ppl_logevent("Agent rejected "
-                                 "session-bind@openssh.com (code %u); "
-                                 "disabling agent authentication",
-                                 (unsigned)reply_type);
-                    ppl_printf("SSH agent refused session binding.\r\n");
-                    s->done_agent = true;
-                    ssh2_userauth_agent_close(s);
-                    goto done_agent_query;
+                    BinarySource bsrc[1];
+                    BinarySource_BARE_INIT_PL(bsrc, s->agent_response);
+                    uint32_t msglen = get_uint32(bsrc);
+                    unsigned char reply_type = get_byte(bsrc);
+                    if (get_err(bsrc) || msglen < 1 ||
+                        msglen > AGENT_MAX_MSGLEN - 4 ||
+                        s->agent_response.len != 4 + (size_t)msglen ||
+                        ((reply_type == SSH_AGENT_SUCCESS ||
+                          reply_type == SSH_AGENT_FAILURE) && msglen != 1)) {
+                        ppl_logevent("Agent returned malformed response to "
+                                     "session-bind@openssh.com; "
+                                     "disabling agent authentication");
+                        s->done_agent = true;
+                        ssh2_userauth_agent_close(s);
+                        goto done_agent_query;
+                    } else if (reply_type == SSH_AGENT_SUCCESS) {
+                        ppl_logevent("Bound SSH agent session to host key");
+                    } else if (reply_type == SSH_AGENT_FAILURE) {
+                        ppl_logevent("Agent does not support "
+                                     "session-bind@openssh.com; continuing");
+                    } else {
+                        ppl_logevent("Agent rejected "
+                                     "session-bind@openssh.com (code %u); "
+                                     "disabling agent authentication",
+                                     (unsigned)reply_type);
+                        ppl_printf("SSH agent refused session binding.\r\n");
+                        s->done_agent = true;
+                        ssh2_userauth_agent_close(s);
+                        goto done_agent_query;
+                    }
                 }
+            } else if (s->done_agent) {
+                goto done_agent_query;
             }
-        } else if (s->done_agent) {
-            goto done_agent_query;
         }
 
         if (!s->done_agent && s->ppl.bpp->server_sig_algs) {
@@ -906,6 +907,12 @@ static void ssh2_userauth_process_queue(PacketProtocolLayer *ppl)
             ppl_logevent("Failed to get reply from Pageant");
         }
       done_agent_query:;
+#ifdef PUTTY_CAC
+        if (s->agent_key_index >= s->agent_key_limit) {
+            s->done_agent = true;
+            ssh2_userauth_agent_close(s);
+        }
+#endif
     }
 
     s->got_username = false;
@@ -1061,7 +1068,11 @@ static void ssh2_userauth_process_queue(PacketProtocolLayer *ppl)
 
         s->tried_pubkey_config = false;
         s->kbd_inter_refused = false;
+#ifdef PUTTY_CAC
+        s->done_agent = (s->agent_mode == AGENT_CONN_STREAM_DEAD);
+#else
         s->done_agent = false;
+#endif
 
         while (1) {
             /*
@@ -2586,10 +2597,14 @@ static void ssh2_userauth_agent_init(struct ssh2_userauth_state *s)
         return;
 
     Socket *skt = agent_connect(&s->agent_plug);
-    if (!sk_socket_error(skt)) {
+    const char *err = sk_socket_error(skt);
+    if (!err) {
         s->agent_sock = skt;
         s->agent_mode = AGENT_CONN_STREAM;
     } else {
+        logeventf(s->ppl.logctx,
+                  "Unable to open stream connection to agent (%s); "
+                  "skipping session-bind@openssh.com", err);
         sk_close(skt);
         s->agent_mode = AGENT_CONN_LEGACY_QUERY;
     }
@@ -2639,8 +2654,13 @@ static void ssh2_userauth_agent_receive(Plug *plug, int urgent,
     struct ssh2_userauth_state *s =
         container_of(plug, struct ssh2_userauth_state, agent_plug);
 
-    if (len == 0 || !s->agent_query_pending || !s->agent_sock_reply)
+    if (len == 0)
         return;
+
+    if (!s->agent_query_pending || !s->agent_sock_reply) {
+        ssh2_userauth_agent_close(s);
+        return;
+    }
 
     if (s->agent_sock_reply->len < 4) {
         size_t need = 4 - s->agent_sock_reply->len;
@@ -2670,15 +2690,18 @@ static void ssh2_userauth_agent_receive(Plug *plug, int urgent,
             return;
     }
 
+    if (len > 0) {
+        strbuf_clear(s->agent_sock_reply);
+        ssh2_userauth_agent_close(s);
+        ssh2_userauth_agent_callback(s, NULL, 0);
+        return;
+    }
+
     assert(frame_len <= (size_t)INT_MAX);
     void *reply = snewn(frame_len, unsigned char);
     memcpy(reply, s->agent_sock_reply->u, frame_len);
 
-    bool trailing = (len > 0);
     strbuf_clear(s->agent_sock_reply);
-    if (trailing)
-        ssh2_userauth_agent_close(s);
-
     ssh2_userauth_agent_callback(s, reply, (int)frame_len);
 }
 
@@ -2712,6 +2735,7 @@ static void ssh2_userauth_agent_query(
             ssh2_userauth_agent_callback(s, NULL, 0);
             return;
         }
+        /* Safe if req was already finalised by ssh2_agent_build_session_bind. */
         strbuf_finalise_agent_query(req);
         if (!s->agent_sock_reply)
             s->agent_sock_reply = strbuf_new_nm();
@@ -2743,6 +2767,7 @@ static void ssh2_userauth_agent_callback(void *uav, void *reply, int replylen)
     s->auth_agent_query = NULL;
 #ifdef PUTTY_CAC
     s->agent_query_pending = false;
+    sfree(s->agent_response_to_free);
 #endif
     s->agent_response_to_free = reply;
     s->agent_response = make_ptrlen(reply, replylen);

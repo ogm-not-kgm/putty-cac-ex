@@ -115,10 +115,9 @@ static ChanopenResult chan_open_auth_agent(
         if (ch)
             CHANOPEN_RETURN_SUCCESS(ch);
 
-        logevent(s->ppl.logctx,
-                 "Agent does not support stream connections; "
-                 "agent forwarding without session-bind");
-        CHANOPEN_RETURN_SUCCESS(agentf_new(sc));
+        CHANOPEN_RETURN_FAILURE(
+            SSH2_OPEN_CONNECT_FAILED,
+            ("Unable to open stream connection to agent for session-bind"));
     }
 
     logevent(s->ppl.logctx,

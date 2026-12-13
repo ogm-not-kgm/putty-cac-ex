@@ -759,7 +759,8 @@ void ssh2kex_coroutine(struct ssh2_transport_state *s, bool *aborted)
         }
 
 #ifdef PUTTY_CAC
-        if (!s->got_session_id && !s->initial_hostkey_blob) {
+        if (!s->got_session_id && !s->initial_hostkey_blob &&
+            s->sigdata.len > 0) {
             s->initial_hostkey_blob = strbuf_new();
             ssh_key_public_blob(
                 s->hkey, BinarySink_UPCAST(s->initial_hostkey_blob));
