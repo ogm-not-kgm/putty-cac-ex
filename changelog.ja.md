@@ -88,3 +88,12 @@
   - `code/test/test_session_bind.c`, `code/CMakeLists.txt`: `stubs/null-seat.c` をリンクし、`UserauthHarness` を用いた非ストリーム時スキップ・ストリーム再利用・バインド前/認証途中切断時フェイルクローズ・転送フォールバックの単体テストを追加。
 - **バージョン更新 (`0.85.3+rv20260820.p5`)**:
   - `code/version.h`: `RELEASE` / `TEXTVER` を `0.85.3+rv20260820.p5`、`BINARY_VERSION` を `0,85,3,6` に更新（`SSHVER` は `-Release-0.85-3` を維持）。
+
+## `0.85.3+rv20260820.p6` (2026-12-13)
+- **上流向け `session-bind@openssh.com` セキュリティ・メモリ安全性強化の移植**:
+  - `code/ssh/connection2-client.c`: ホスト鍵署名利用可能時に `agentf_new_bound()` が失敗した場合、非バインド `agentf_new()` へフォールバックせず `SSH2_OPEN_CONNECT_FAILED` でフェイルクローズするよう変更。
+  - `code/ssh/agentf.c`: `sshfwd_initiate_close()` 同期解放に伴う Use-After-Free 再入を防ぐため、`bind_req` 初回送信 (`agentf_bound_send_bind_cb`) および `AFB_DONE` 遷移後の `inbuffer` / `eof` フラッシュ (`agentf_bound_flush_cb`) をトップレベルコールバックへ遅延化。また `AFB_PENDING` 中の `inbuffer` 上限を `AGENT_MAX_MSGLEN` に制限、`SSH_AGENT_SUCCESS`/`FAILURE` 応答の `msglen == 1` 必須化、`AFB_DONE` 異常切断時の `agentf_bound_fail_close()` 統一、および `sk_socket_error()` を含むエラーログ改善を実施。
+  - `code/ssh/userauth2-client.c`, `code/ssh/kex2-client.c`: `change_username` 再試行ループで `AGENT_CONN_STREAM_DEAD` を維持するよう修正、鍵 0 件時の早期ソケットクローズ追加、`SSH_AGENT_SUCCESS`/`FAILURE` の `msglen == 1` チェック追加、待機外受信および余剰バイト付き応答時のフェイルクローズ化、`agent_connect()` 失敗時の `sk_socket_error()` ログ出力改善、および初回署名保存時の `s->sigdata.len > 0` ガードを追加。
+  - `code/CMakeLists.txt`, `code/test/test_session_bind.c`: `test_session_bind` から重複する `stubs/null-seat.c` を削除（`stubs/no-iso2022.c` は維持）し、遅延送信／再入フラッシュ・バッファ上限・不正応答長・待機外／余剰バイト受信・鍵 0 件クローズ・`change_username` 再試行を含む全 18 項目の単体テストへ拡充。
+- **バージョン更新 (`0.85.3+rv20260820.p6`)**:
+  - `code/version.h`: `RELEASE` / `TEXTVER` を `0.85.3+rv20260820.p6`、`BINARY_VERSION` を `0,85,3,7` に更新（`SSHVER` は `-Release-0.85-3` を維持）。

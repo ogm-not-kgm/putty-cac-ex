@@ -267,6 +267,7 @@ typedef struct agentf_bound {
     Plug plug;
     bufchain inbuffer;
     strbuf *bind_reply;
+    strbuf *bind_req;
     AgentfBoundState state;
     bool input_wanted;
     bool rcvd_eof;
@@ -281,6 +282,7 @@ typedef struct agentf_bound {
  */
 static void agentf_bound_fail_close(agentf_bound *afb, const char *reason)
 {
+    delete_callbacks_for_context(afb);
     afb->state = AFB_FAILED;
     if (afb->s) {
         sk_close(afb->s);
@@ -290,8 +292,14 @@ static void agentf_bound_fail_close(agentf_bound *afb, const char *reason)
         strbuf_free(afb->bind_reply);
         afb->bind_reply = NULL;
     }
+    if (afb->bind_req) {
+        strbuf_free(afb->bind_req);
+        afb->bind_req = NULL;
+    }
     sshfwd_initiate_close(afb->c, reason);
 }
+
+static void agentf_bound_flush_cb(void *vctx);
 
 static void agentf_bound_plug_closing(Plug *plug, PlugCloseType type,
                                       const char *error_msg)
@@ -312,7 +320,7 @@ static void agentf_bound_plug_closing(Plug *plug, PlugCloseType type,
     }
 
     if (type != PLUGCLOSE_NORMAL) {
-        sshfwd_initiate_close(afb->c, error_msg);
+        agentf_bound_fail_close(afb, error_msg);
     } else {
         sshfwd_write_eof(afb->c);
     }
@@ -371,6 +379,14 @@ static void agentf_bound_plug_receive(Plug *plug, int urgent,
         agentf_bound_fail_close(afb, "Agent rejected session-bind");
         return;
     }
+    if (msglen != 1) {
+        logeventf(afb->logctx,
+                  "Agent returned malformed session-bind@openssh.com "
+                  "reply length (%u); closing channel",
+                  (unsigned)msglen);
+        agentf_bound_fail_close(afb, "Agent session-bind protocol error");
+        return;
+    }
 
     if (reply_type == SSH_AGENT_SUCCESS) {
         logevent(afb->logctx,
@@ -385,17 +401,7 @@ static void agentf_bound_plug_receive(Plug *plug, int urgent,
     strbuf_free(afb->bind_reply);
     afb->bind_reply = NULL;
 
-    size_t backlog = 0;
-    while (bufchain_size(&afb->inbuffer) > 0 && afb->s) {
-        ptrlen chunk = bufchain_prefix(&afb->inbuffer);
-        backlog = sk_write(afb->s, chunk.ptr, chunk.len);
-        bufchain_consume(&afb->inbuffer, chunk.len);
-    }
-    if (afb->rcvd_eof && afb->s)
-        sk_write_eof(afb->s);
-    sshfwd_unthrottle(afb->c, backlog);
-    if (!afb->input_wanted && afb->s)
-        sk_set_frozen(afb->s, true);
+    queue_toplevel_callback(agentf_bound_flush_cb, afb);
 
     if (len > 0)
         sshfwd_write(afb->c, data, len);
@@ -405,7 +411,7 @@ static void agentf_bound_plug_sent(Plug *plug, size_t bufsize)
 {
     agentf_bound *afb = container_of(plug, agentf_bound, plug);
 
-    if (afb->state == AFB_DONE)
+    if (afb->state == AFB_DONE && bufchain_size(&afb->inbuffer) == 0)
         sshfwd_unthrottle(afb->c, bufsize);
 }
 
@@ -423,12 +429,44 @@ static void agentf_bound_free(Channel *chan)
     assert(chan->vt == &agentf_bound_channelvt);
     agentf_bound *afb = container_of(chan, agentf_bound, chan);
 
+    delete_callbacks_for_context(afb);
     if (afb->s)
         sk_close(afb->s);
     if (afb->bind_reply)
         strbuf_free(afb->bind_reply);
+    if (afb->bind_req)
+        strbuf_free(afb->bind_req);
     bufchain_clear(&afb->inbuffer);
     sfree(afb);
+}
+
+static void agentf_bound_flush_cb(void *vctx)
+{
+    agentf_bound *afb = (agentf_bound *)vctx;
+
+    if (afb->state != AFB_DONE || !afb->s)
+        return;
+
+    if (bufchain_size(&afb->inbuffer) > 0) {
+        ptrlen chunk = bufchain_prefix(&afb->inbuffer);
+        strbuf *copy = strbuf_dup(chunk);
+        bufchain_consume(&afb->inbuffer, chunk.len);
+        queue_toplevel_callback(agentf_bound_flush_cb, afb);
+        sk_write(afb->s, copy->s, copy->len);
+        strbuf_free(copy);
+        return;
+    }
+
+    if (afb->rcvd_eof) {
+        afb->rcvd_eof = false;
+        queue_toplevel_callback(agentf_bound_flush_cb, afb);
+        sk_write_eof(afb->s);
+        return;
+    }
+
+    if (!afb->input_wanted && afb->s)
+        sk_set_frozen(afb->s, true);
+    sshfwd_unthrottle(afb->c, 0);
 }
 
 static size_t agentf_bound_send(Channel *chan, bool is_stderr,
@@ -439,7 +477,16 @@ static size_t agentf_bound_send(Channel *chan, bool is_stderr,
 
     if (afb->state == AFB_FAILED)
         return 0;
-    if (afb->state == AFB_PENDING) {
+    if (afb->state == AFB_PENDING || bufchain_size(&afb->inbuffer) > 0) {
+        if (afb->state == AFB_PENDING &&
+            (length > AGENT_MAX_MSGLEN ||
+             bufchain_size(&afb->inbuffer) > AGENT_MAX_MSGLEN - length)) {
+            logevent(afb->logctx,
+                     "Forwarded agent data exceeded buffer limit during "
+                     "session-bind; closing channel");
+            agentf_bound_fail_close(afb, "Agent forwarding buffer overflow");
+            return 0;
+        }
         bufchain_add(&afb->inbuffer, data, length);
         return bufchain_size(&afb->inbuffer);
     }
@@ -451,9 +498,14 @@ static void agentf_bound_send_eof(Channel *chan)
     assert(chan->vt == &agentf_bound_channelvt);
     agentf_bound *afb = container_of(chan, agentf_bound, chan);
 
-    afb->rcvd_eof = true;
-    if (afb->state == AFB_DONE && afb->s)
+    if (afb->state == AFB_FAILED)
+        return;
+    if (afb->state == AFB_DONE && afb->s &&
+        bufchain_size(&afb->inbuffer) == 0) {
         sk_write_eof(afb->s);
+        return;
+    }
+    afb->rcvd_eof = true;
 }
 
 static void agentf_bound_set_input_wanted(Channel *chan, bool wanted)
@@ -496,6 +548,19 @@ static const ChannelVtable agentf_bound_channelvt = {
     .request_response = chan_no_request_response,
 };
 
+static void agentf_bound_send_bind_cb(void *vctx)
+{
+    agentf_bound *afb = (agentf_bound *)vctx;
+
+    if (afb->state != AFB_PENDING || !afb->bind_req || !afb->s)
+        return;
+
+    strbuf *req = afb->bind_req;
+    afb->bind_req = NULL;
+    sk_write(afb->s, req->s, req->len);
+    strbuf_free(req);
+}
+
 Channel *agentf_new_bound(
     SshChannel *c, LogContext *logctx, ptrlen bind_req)
 {
@@ -506,7 +571,11 @@ Channel *agentf_new_bound(
     afb->plug.vt = &agentf_bound_plugvt;
 
     Socket *skt = agent_connect(&afb->plug);
-    if (sk_socket_error(skt)) {
+    const char *err = sk_socket_error(skt);
+    if (err) {
+        logeventf(logctx,
+                  "Unable to open stream connection to agent (%s); "
+                  "refusing agent forwarding", err);
         sk_close(skt);
         sfree(afb);
         return NULL;
@@ -517,12 +586,13 @@ Channel *agentf_new_bound(
     afb->s = skt;
     afb->state = AFB_PENDING;
     afb->bind_reply = strbuf_new();
+    afb->bind_req = strbuf_dup(bind_req);
     bufchain_init(&afb->inbuffer);
     afb->input_wanted = true;
     afb->chan.vt = &agentf_bound_channelvt;
     afb->chan.initial_fixed_window_size = 0;
 
-    sk_write(afb->s, bind_req.ptr, bind_req.len);
+    queue_toplevel_callback(agentf_bound_send_bind_cb, afb);
     return &afb->chan;
 }
 #endif
